@@ -1188,7 +1188,7 @@ main {
                 c64TextioPrograms.takeIf { profile.library == "c64" }.orEmpty() +
                 trs80m4TextioPrograms.mapValues { it.value.source }.takeIf { profile.library == "trs80m4" }.orEmpty() +
                 float32Programs.mapValues { it.value.source }.takeIf { profile.floats }.orEmpty() + keyboardPrograms
-            val failed = sources.filterKeys { it !in linker.notLinked }.filter { (_, source) ->
+            val failed = sources.filterKeys { it !in linker.notLinked && it !in programsWithArenaState }.filter { (_, source) ->
                 val result = compileText(target, true, source, dir) ?: return@filter true
                 val llFile = compiledLlFile(result)
                 val executable = llFile.resolveSibling(llFile.fileName.toString().removeSuffix(".ll") + profile.outputExtension)
@@ -1260,7 +1260,7 @@ main {
             return errors.errors.map { it.substringAfter(": ") }
         }
         rejected(coco, "main { sub start() { } }", 0x2510u) shouldBe listOf("the load address $2510 must be a multiple of 256 on llvm triple profile 'mc6809-coco'")
-        rejected(coco, "main { sub start() { } }", 0x12000u) shouldBe listOf("the load address $00012000 is beyond the 16-bit address space")
+        rejected(coco, "main { sub start() { } }", 0x12000u) shouldBe listOf("the load address $012000 is beyond the 16-bit address space")
         rejected(LlvmTarget(2, mc6809SimProfile), "main { sub start() { } }", 0x2000u) shouldBe
             listOf("the llvm triple profile 'mc6809-sim' has no load_address, so the program's load address can't be set")
         rejected(LlvmTarget(), "%address $2500\nmain { sub start() { } }") shouldBe listOf("the %address directive is not available on the hosted llvm64 target")
@@ -2686,6 +2686,9 @@ private val notRunOnRiscv = setOf(
     "diskio status of the last disk operation"
 ) + programsWithLp64Extsubs
 
+// llvm16 has the arena of the 6502 targets, without the Arena state of llvm32 and llvm64
+private val programsWithArenaState = setOf("arena allocations aligned to 8 bytes, and sys.wait and sys.waitvsync")
+
 private val programsWithWideAddresses =
     programsWith64BitAddresses - "abs, min, max, clamp, sgn and sqrt with quads and uquads, and sgn of unsigned values" + listOf(
         $$"32-bit literals above $7fff_ffff keep their written value as a uquad, quad or pointer, also in comparisons and regrouped constants",
@@ -2728,7 +2731,7 @@ private val notRunOnMos: Map<String, String> =
     ).associateWith { "mos-sim has no file system" } +
     mapOf(
         "math atan2, direction, mul16_last_upper, sorting and lineclip" to "math.atan2 needs atan2f and floorf, which the mos-sim C library lacks",
-        "arena allocations aligned to 8 bytes, and sys.wait and sys.waitvsync" to "the llvm16 arena is the word arena, which doesn't align to 8 bytes"
+        "arena allocations aligned to 8 bytes, and sys.wait and sys.waitvsync" to "the llvm16 arena is the word arena of the 6502 targets, without an Arena state"
     )
 
 // the programs that don't run as they are on llvm16 in usim09batch, with the reason
@@ -2752,7 +2755,7 @@ private val notRunOn6809: Map<String, String> =
     ).associateWith { "picolibc's semihost build for usim09batch has no file system: fopen links but returns NULL" } +
     mapOf(
         "math atan2, direction, mul16_last_upper, sorting and lineclip" to "math.atan2 needs atan2f and floorf, which picolibc lacks without its float library",
-        "arena allocations aligned to 8 bytes, and sys.wait and sys.waitvsync" to "the llvm16 arena is the word arena, which doesn't align to 8 bytes"
+        "arena allocations aligned to 8 bytes, and sys.wait and sys.waitvsync" to "the llvm16 arena is the word arena of the 6502 targets, without an Arena state"
     )
 
 // the programs that don't run as they are on llvm16 in z88dk-ticks, with the reason
@@ -2781,7 +2784,7 @@ private val notRunOnZ80: Map<String, String> =
     mapOf(
         "fileio copying between two open files, seeking and the end of the file" to
             "the fread of z88dk +test doesn't set the end-of-file flag, so a loop that reads until fileio.eof() never ends",
-        "arena allocations aligned to 8 bytes, and sys.wait and sys.waitvsync" to "the llvm16 arena is the word arena, which doesn't align to 8 bytes",
+        "arena allocations aligned to 8 bytes, and sys.wait and sys.waitvsync" to "the llvm16 arena is the word arena of the 6502 targets, without an Arena state",
         "pointers to memory-mapped variables use the same storage as the variables" to
             $$"the +test program starts at address 0, so its own variables are at the memory-mapped $0400"
     )
@@ -2794,7 +2797,7 @@ private val notRunOnZ88dk: Map<String, String> =
     ) +
     programsWithWideAddresses.associateWith { "addresses wider than the 16-bit pointers of llvm16" } +
     mapOf(
-        "arena allocations aligned to 8 bytes, and sys.wait and sys.waitvsync" to "the llvm16 arena is the word arena, which doesn't align to 8 bytes"
+        "arena allocations aligned to 8 bytes, and sys.wait and sys.waitvsync" to "the llvm16 arena is the word arena of the 6502 targets, without an Arena state"
     )
 
 // the programs that don't run as they are on llvm16 in tnylpo, with the reason
@@ -8574,30 +8577,37 @@ main {
 %zeropage basicsafe
 
 main {
+    arena.Arena a
+    arena.Arena b
+
     sub start() {
-        arena.init(memory("slab", 100, 0) + 1, 99)
-        pointer p1 = arena.alloc(3)
-        pointer p2 = arena.alloc(8)
-        pointer p3 = arena.alloc(1)
+        arena.init(&&a, memory("slab", 100, 0) + 1, 99)
+        arena.init(&&b, memory("slab2", 40, 0), 40)
+        pointer p1 = arena.alloc(&&a, 3)
+        pointer p2 = arena.alloc(&&a, 8)
+        pointer p3 = arena.alloc(&&a, 1)
         txt.print_bool((p1 & 7) == 0 and (p2 & 7) == 0 and (p3 & 7) == 0)
         txt.spc()
         txt.print_l((p2 - p1) as long)
         txt.spc()
         txt.print_l((p3 - p2) as long)
         txt.spc()
-        txt.print_bool(arena.alloc(200) == 0)
+        txt.print_bool(arena.alloc(&&a, 200) == 0)
         txt.spc()
-        txt.print_bool(arena.alloc(0) == 0)
-        arena.reset()
+        txt.print_bool(arena.alloc(&&a, 0) == 0)
+        pointer q1 = arena.alloc(&&b, 5)
+        arena.reset(&&a)
         txt.spc()
-        txt.print_bool(arena.alloc(3) == p1)
+        txt.print_bool(arena.alloc(&&a, 3) == p1)
+        txt.spc()
+        txt.print_bool(arena.alloc(&&b, 5) == q1 + 8)
         txt.nl()
         sys.wait(3)
         repeat 3
             sys.waitvsync()
         txt.print("waited\n")
     }
-}""", "true 8 8 true true true\nwaited\n"),
+}""", "true 8 8 true true true true\nwaited\n"),
 
     "byte and word values loaded from memory and widened, signed and unsigned" to OutputProgram("""
 %import textio

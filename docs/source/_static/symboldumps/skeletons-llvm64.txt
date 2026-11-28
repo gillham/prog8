@@ -369,9 +369,10 @@ LIBRARY MODULE NAME: shared_aligned_long_arena
 ----------------------------------------------
 
 arena  {
-    alloc  (long size) -> uquad
-    init  (uquad base_addr, long size)
-    reset  ()
+    struct Arena
+    alloc  (^^arena.Arena state, long size) -> uquad
+    init  (^^arena.Arena state, uquad base_addr, long size)
+    reset  (^^arena.Arena state)
 }
 
 

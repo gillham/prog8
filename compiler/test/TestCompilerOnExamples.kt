@@ -340,11 +340,7 @@ class TestCompilerOnExamplesVirtual: FunSpec({
             ExampleSizes("fountain", virtualInstrCountOptimized=194, virtualInstrCountUnoptimized=800, virtualRegCountOptimized=80, virtualRegCountUnoptimized=347),
             ExampleSizes("pixelshader", virtualInstrCountOptimized=84, virtualInstrCountUnoptimized=210, virtualRegCountOptimized=17, virtualRegCountUnoptimized=60),
             ExampleSizes("sincos", virtualInstrCountOptimized=300, virtualInstrCountUnoptimized=907, virtualRegCountOptimized=115, virtualRegCountUnoptimized=386),
-            ExampleSizes("pointers/animalgame", virtualInstrCountOptimized=452, virtualInstrCountUnoptimized=2173, virtualRegCountOptimized=164, virtualRegCountUnoptimized=922),
-            ExampleSizes("pointers/binarytree", virtualInstrCountOptimized=670, virtualInstrCountUnoptimized=2340, virtualRegCountOptimized=264, virtualRegCountUnoptimized=1006),
-            ExampleSizes("pointers/hashtable", virtualInstrCountOptimized=683, virtualInstrCountUnoptimized=2338, virtualRegCountOptimized=286, virtualRegCountUnoptimized=1026),
-            ExampleSizes("pointers/sortedlist", virtualInstrCountOptimized=422, virtualInstrCountUnoptimized=2573, virtualRegCountOptimized=141, virtualRegCountUnoptimized=1100),
-            ExampleSizes("pointers/fountain-virtual", virtualInstrCountOptimized=216, virtualInstrCountUnoptimized=819, virtualRegCountOptimized=88, virtualRegCountUnoptimized=348),
+            ExampleSizes("pointers/fountain-virtual", virtualInstrCountOptimized=229, virtualInstrCountUnoptimized=834, virtualRegCountOptimized=99, virtualRegCountUnoptimized=362),
             ExampleSizes("pointers/sorting", virtualInstrCountOptimized=470, virtualInstrCountUnoptimized=2260, virtualRegCountOptimized=148, virtualRegCountUnoptimized=953),
             ExampleSizes("textelite")
         ),

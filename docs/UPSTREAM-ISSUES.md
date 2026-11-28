@@ -2,7 +2,7 @@
 
 Bugs found while working on the `llvm` branch that are also on `master` and have nothing to do with the llvm targets
 or quad support. Each repro was checked on a compiler built from `master` at `8bcd17674`, the virtual and cx16 targets,
-and all of them still fail on `master` at `a3850d7fd`.
+and all of them still fail on `master` at `a68b7138e`.
 "Branch" says whether `llvm` already has a fix that could be sent upstream.
 
 Keeping the list: add new items at the end with the next number, and remove an item once its repro passes on `master`.
@@ -244,16 +244,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
   `msb(w)` on every target, also with `-noopt` (`-printast2` shows `lsb()`), but on a big-endian machine the byte at
   the word's address is the high byte.
 - Branch: fixed; on a big-endian target the rewrite is `@(&w)` to `msb(w)` and `@(&w+1)` to `lsb(w)`.
-
-**U41. With `-noopt`, no qemu68k program assembles**
-- Repro: a program with an empty `main`, built with `-target qemu68k -noopt`: vasm stops with "instruction not
-  supported on selected architecture" at `andi.l #-2,a2` in `qemu.bootinfo_ptr` (`master` a4b59f6b3); optimized
-  builds and `amiga500 -noopt` assemble. qemu68k is a 68020 target (vasm gets `-m68020`), but no 680x0 has an
-  ANDI to an address register: its destination must be a data register or memory, so vasm's message is misleading.
-  The unoptimized code rounds the address up to even (`(x + 1) & -2`) in an address register; the AND has to
-  go through a data register. Still fails on `master` 2cac14654.
-- Branch: fixed; the m68k code generator does `and`, `or`, `eor` and `not` on a value in an address register in d0
-  (`move.l a2,d0 / andi.l #-2,d0 / movea.l d0,a2`).
 
 **U42. On c128, a program over about 9 KB never starts, and returning to BASIC crashes**
 - Repro: `bugs/u42_c128_startup_under_basic_rom.p8` (16 KB of filler, then `txt.print("hello c128")`) in x128: nothing
@@ -843,13 +833,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
   symbols too; `A`, `x` and `y` are fine.
 - Branch: fixed with an error for such a name on 6502 targets; the parameters of `math.mul32` and `math.gcd` (which
   have no accumulator shifts, so they work on `master`) are renamed for it.
-
-**U126. Storing zero in a field of a direct struct variable crashes the IR targets**
-- Where: `AssignmentGen.translateRegularAssign`, the struct instance case from 5dcf746d9: `STOREZI` with a direct
-  address; the schema wants an indirect one.
-- Repro: `bugs/u126_struct_field_zero.p8`: `p.w = 0`: "STOREZI: needs INDIRECT memory reference, got DIRECT" (virtual,
-  m68k, `-newcodegen`). It worked at 32f82e9e1.
-- Branch: fixed, `STOREZM`.
 
 **U127. `p.ptr^^ = value` on a direct struct variable writes the pointer field, not what it points to**
 - Where: the direct field access from 5dcf746d9 and c9f874c55 doesn't look at `PtPointerDeref.derefLast`: the struct

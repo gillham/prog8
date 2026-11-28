@@ -2316,6 +2316,7 @@ easygfx  {
     ^^graphics.RastPort  rastport
     uword  width
     ^^intuition.Window  window
+    active_screen  () -> ^^intuition.Screen
     circle  (word cx, word cy, word radius, ubyte pen)
     clear  (ubyte pen)
     close  ()
@@ -2913,6 +2914,8 @@ gfxtext  {
     char  (uword x, uword y, ubyte chr, ubyte color)
     init  (uword p, ubyte d, ^^long bitplanes)
     print  (uword x, uword y, str message, ubyte color)
+    set_font  (long font)
+    set_glyph  (ubyte codepoint, long rows)
 }
 
 

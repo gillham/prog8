@@ -96,6 +96,69 @@ under a heading says that it was looked at. One line for each change, with the c
 
 ## Entries
 
+## master a3850d7fd .. a68b7138e, merged 2026-11-28
+
+### Language and grammar
+nothing
+
+### Builtin functions
+nothing
+
+### Library
+- `arena` on m68k and virtual: the state is a caller-owned `arena.Arena` struct; `init(^^Arena state, pointer
+  base_addr, long size)`, `alloc(^^Arena state, long size)` and `reset(^^Arena state)` take it, so several arenas can
+  be used at once. The 6502 arena keeps its one-slab API, so the `pointers` examples that use it (`animalgame`,
+  `binarytree`, `hashtable`, `sortedlist`) build for 6502 targets only (8403bcda0)
+- Amiga and qemu68k: `p8_sys_startup.terminate`, which `sys.exit` jumps to; on qemu68k it calls `cleanup_at_exit`
+  before the halt (8403bcda0)
+- Amiga `hwinfo`: `MemRegion` has a `priority` field, `MemHeader.Free` is a `long` (8403bcda0)
+- Amiga `gfxtext`: `set_font(long font)` and `set_glyph(ubyte codepoint, long rows)` (5d555216f); `easygfx`:
+  `active_screen()` (0b3aaa513)
+
+### IR
+- nothing in the instructions; `MemoryAddress.toHex()` pads an address to 2, 4, 6 or 8 hex digits, so
+  `[$2]` is written `[$02]` (f305c28b8)
+
+### Errors and warnings
+- the warning "this store may rebuild a scratch pointer ..." for `@(base + index) = value` is now the info "slow
+  store; use a zero-page base with a ubyte index if possible"; it also looks at a word base on the right of the `+`,
+  and stays quiet for a base that may still end up in zero page (0b3aaa513)
+
+### Command line
+nothing
+
+### Conventions of 6502 programs
+nothing (`toHex()` of a number from $10000 to $ffffff has 6 digits instead of 8, which only m68k addresses use,
+f305c28b8)
+
+### Bugs fixed
+- m68k: `andi`, `ori`, `eori` and `not` on a value in an address register go through d0 (65a020710); this is U41,
+  which passes on `master` now and is removed from `docs/UPSTREAM-ISSUES.md`
+- U126 (`p.x = 0` on a direct struct variable crashed the IR targets): fixed on `master` with the same `STOREZM` as
+  the branch (8403bcda0); removed from `docs/UPSTREAM-ISSUES.md`
+- `scripts/bmx.py` with 16 colors (8ae8cd096)
+- checked on `master` at a68b7138e: all repros of `bugs/check.py`; only U41 and U126 pass. The repros that need an
+  emulator (U31, U40, U49, U59, U62, U63, U66, U69, U71, U73, U74, U76, U80, U82-U87, U90, U92) give the same .asm
+  as on `master` at a3850d7fd, apart from the m68k hex formatting and the qemu68k exit routine
+
+### LLVM branch only
+- the llvm32 and llvm64 `arena` (`shared_aligned_long_arena.p8`) takes an `arena.Arena` state like the m68k and
+  virtual one, so a program written for virtual builds for them too; it still aligns allocations to 8 bytes. llvm16
+  keeps the 6502 arena, so the llvm arena test program, which now uses two arenas, is not built for llvm16
+- the four `pointers` examples on the 6502 arena are no longer in the virtual list of `TestCompilerOnExamples`, as
+  upstream did; `scripts/llvm-opt-check.py` skips them, as they don't compile for llvm64 any more
+- conflict in `InstrBitwise.kt` (U41): upstream's code taken for the immediate forms and `not`; the branch's handling
+  of the register forms (`and`/`or`/`eor` with an address register destination), which upstream doesn't have, is kept
+- conflict in `TestCompilerOnExamples.kt`: upstream's sizes for `fountain-virtual`, the branch's for `sorting`
+  (470 instructions against 452 on `master`, a difference from before this merge) and `textelite`
+- the error for an llvm16 load address beyond 16 bits shows it with 6 hex digits (`$012000`), from the new `toHex()`
+- conflicts in `libraries.rst` (the arena, with the llvm alignment note) and `todo.rst` (both sides' items)
+- conflict in the Amiga symbol dumps: regenerated
+
+### Nothing for p8p8
+- the Prog8 pamphlet (`whatisprog8.html`), `ideas/` documents (variadic subroutines, Amiga library), the `sysinfo` and
+  `blitcop` Amiga examples, the agent prompts, `cx16images.py`, and `todo.rst`
+
 ## master 32f82e9e1 .. a3850d7fd, merged 2026-11-22
 
 ### Language and grammar

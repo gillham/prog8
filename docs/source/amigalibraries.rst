@@ -137,7 +137,8 @@ modules. Import them the same way as any other library::
     defaults. It fills in the module variables: ``ready``, ``cpu``
     (``CPU`` enum), ``fpu``, ``VBR``, ``videomode`` (``VIDEO`` enum),
     ``chipset``, ``chipRegion``, ``floppyCount`` and ``kickVersion``. Memory is
-    reported as ``MemRegion`` structs (``base`` pointer and ``size``);
+    reported as ``MemRegion`` structs (``base`` pointer, ``long size``
+    and ``word priority``);
     ``chipRegion[0]`` holds the single chip RAM segment, ``slowRegions`` holds
     up to 4 entries with ``slowCount``, and
     ``fastRegions`` up to 8 entries with ``fastCount``. Additional regions
@@ -408,7 +409,14 @@ modules. Import them the same way as any other library::
     pointers, ``char()`` draws one glyph and ``print()`` draws a string with
     LF handling and reverse video (bit 7 of the character byte). CPU-only, no
     OS calls, transparent glyph background, exact foreground color including 0.
-    Limited to the embedded 8x8 font; no clipping is performed.
+    The embedded 8x8 font (128 glyphs) is the default after each ``init()``.
+    ``set_font()`` points the renderer at a caller-owned 1024-byte table with
+    8 rows per glyph, and ``set_font(0)`` restores the built-in font.
+    ``set_glyph()`` overwrites one glyph, codepoint 0-127, in the active table
+    from an 8-byte buffer; invalid codepoints are ignored. Bit 7 selects
+    reverse video and is not part of the codepoint. Call the font routines
+    after ``init()`` because ``init()`` resets the font. The active table must
+    be writable RAM when ``set_glyph()`` is used. No clipping is performed.
 
 ``sound``
     Direct Paula audio: hardware-banging 4-channel 8-bit PCM playback with no
@@ -443,7 +451,16 @@ modules. Import them the same way as any other library::
     blocking and returns 0 when the queue is empty; drain messages with
     ``imsg_poll()``/``imsg_reply()`` in animation loops. ``imsg_wait()`` blocks
     until a message arrives. The ``rastport`` and ``window`` variables expose the
-    handles for direct library calls and IDCMP message handling. See
+    handles for direct library calls and IDCMP message handling.
+    ``active_screen()`` returns the screen associated with the current window:
+    the custom screen in fullscreen mode, the Workbench screen in windowed mode,
+    or 0 when closed. The returned pointer is borrowed; use it to access the
+    screen's bitmap or viewport, but let ``easygfx.close()`` close the screen.
+    For example, after opening the display::
+
+        ^^graphics.BitMap bitmap = intuition.GetScreenBitMap(easygfx.active_screen())
+
+    See
     ``examples/amiga/penrose-triangle.p8`` for a polling loop. Kickstart 1.3
     compatible.
 
