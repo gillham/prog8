@@ -5,7 +5,7 @@ import prog8.intermediate.IRDataType
 import prog8.intermediate.RegisterNum
 
 internal class RegisterPool {
-    // everything from 99000 onwards is reserved for special purposes:
+    // 99000 - 99299 are reserved for special purposes, the pool skips them:
     // 99000 - 99099 : WORD registers for syscall arguments and response value(s)
     // 99100 - 99199 : BYTE registers for syscall arguments and response value(s)
     // 99200 - 99299 : LONG registers for syscall arguments and response value(s)
@@ -30,7 +30,8 @@ internal class RegisterPool {
     }
 
     fun next(type: IRDataType): Int {
-        if(nextRegister>=99000)
+        nextRegister = RegisterNum.skipReserved(nextRegister)
+        if(nextRegister>RegisterNum.MAX)
             throw AssemblyError("register pool depleted")
         val result = nextRegister
         nextRegister++

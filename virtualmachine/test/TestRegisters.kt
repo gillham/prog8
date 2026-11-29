@@ -13,6 +13,17 @@ class TestRegisters: FunSpec({
         regs.getUB(1) shouldBe 0u
     }
 
+    test("the register file grows to the registers a program uses") {
+        val regs = Registers()
+        regs.setUW(500, 1234u)
+        regs.ensureSize(2_000_001)
+        regs.setUW(2_000_000, 4321u)
+        regs.setFloat(2_000_000, 1.5)
+        regs.getUW(2_000_000) shouldBe 4321u
+        regs.getFloat(2_000_000) shouldBe 1.5
+        regs.getUW(500) shouldBe 1234u
+    }
+
     test("byte access") {
         val regs = Registers()
         regs.setUB(1000, 123u)

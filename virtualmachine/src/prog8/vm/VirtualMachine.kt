@@ -13,8 +13,8 @@ import kotlin.random.Random
 Virtual machine specs:
 
 Program to execute is not stored in the system memory, it's just a separate list of instructions.
-100K virtual integer registers (64 bits wide, can be used as 8, 16, 32 or 64 bits). r0-r99999
-100K virtual floating point registers (64 bits double precision). fr0-fr99999
+10M virtual integer registers (64 bits wide, can be used as 8, 16, 32 or 64 bits). r0-r9999999
+10M virtual floating point registers (64 bits double precision). fr0-fr9999999
 16 MB of memory. Memory pointers (addresses) are 32 bits.
 Value stack, max 128 entries of 1 byte each.
 
@@ -138,6 +138,7 @@ class VirtualMachine(private val irProgram: IRProgram) {
     init {
         val (prg, labelAddr) = VmProgramLoader().load(irProgram, memory)
         program = prg
+        registers.ensureSize(program.maxOfOrNull { chunk -> chunk.instructions.maxOfOrNull { ins -> ins.registerAccesses.maxOfOrNull { it.register.num } ?: 0 } ?: 0 }?.plus(1) ?: 0)
         artificialLabelAddresses = mutableMapOf()
         labelAddr.forEach { (labelname, artificialAddress) ->
             artificialLabelAddresses[artificialAddress] = program.single { SymbolNames.stripPrefixes(it.label ?: "")==labelname }

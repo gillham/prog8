@@ -3,13 +3,20 @@ package prog8.vm
 import prog8.intermediate.RegisterNum
 
 /**
- * ~100000 virtual integer registers (64 bits wide).
- * ~100000 virtual float registers (64 bits wide).
+ * Virtual integer and float registers (64 bits wide), as many as the program uses (see [ensureSize]).
  * A,X and Y "physical" 6502 registers (8 bits wide).
  */
 class Registers {
-    private val registers = LongArray(99999)
-    private val floatRegisters = DoubleArray(99999)
+    private var registers = LongArray(100000)
+    private var floatRegisters = DoubleArray(100000)
+
+    /** grows the register files so that registers 0 until [size] exist */
+    fun ensureSize(size: Int) {
+        if (size > registers.size) {
+            registers = registers.copyOf(size)
+            floatRegisters = floatRegisters.copyOf(size)
+        }
+    }
     var cpuA: UByte = 0u
     var cpuX: UByte = 0u
     var cpuY: UByte = 0u

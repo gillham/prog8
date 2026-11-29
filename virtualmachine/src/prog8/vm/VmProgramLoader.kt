@@ -43,7 +43,9 @@ class VmProgramLoader {
             }
         }
 
-        var nextLoopReg = 50000
+        // loop counters must not share a register with any subroutine the loop body calls
+        val programRegs = irProgram.registersUsed(permissive = true).let { it.readRegs.keys + it.writeRegs.keys }
+        var nextLoopReg = (programRegs.map { it.num }.filterNot { RegisterNum.isReserved(it) }.maxOrNull() ?: 0) + 1
         // --- expand IRLoopChunks in place into linear IRCodeChunk sequences for VM ---
         fun expandLoopsInList(chunks: MutableList<IRCodeChunkBase>) {
             var idx = 0
@@ -53,7 +55,7 @@ class VmProgramLoader {
                     val used = chunk.usedRegisters()
                     val usedNums = (used.intRegsRead.keys + used.intRegsWritten.keys).map { it.value }.toSet()
                     var loopReg = nextLoopReg
-                    while(loopReg in usedNums || loopReg in 99000..99300) loopReg++
+                    while(loopReg in usedNums || RegisterNum.isReserved(loopReg)) loopReg++
                     nextLoopReg = loopReg + 1
                     val initVal = if(chunk.trip==65536) 0 else chunk.trip
                     val header = IRCodeChunk(null, null)
@@ -95,7 +97,7 @@ class VmProgramLoader {
                         val used = el.usedRegisters()
                         val usedNums = (used.intRegsRead.keys + used.intRegsWritten.keys).map { it.value }.toSet()
                         var loopReg=nextLoopReg
-                        while(loopReg in usedNums || loopReg in 99000..99300) loopReg++
+                        while(loopReg in usedNums || RegisterNum.isReserved(loopReg)) loopReg++
                         nextLoopReg = loopReg + 1
                         val initVal = if(el.trip==65536) 0 else el.trip
                         val header = IRCodeChunk(null, null)
@@ -145,7 +147,7 @@ class VmProgramLoader {
             val used = loop.usedRegisters()
             val usedNums = (used.intRegsRead.keys + used.intRegsWritten.keys).map { it.value }.toSet()
             var loopReg = nextLoopReg
-            while(loopReg in usedNums || loopReg in 99000..99300) loopReg++
+            while(loopReg in usedNums || RegisterNum.isReserved(loopReg)) loopReg++
             nextLoopReg = loopReg + 1
             // handle trip up to 65536: WORD register, 65536 wraps to 0
             val initVal = if(loop.trip==65536) 0 else loop.trip

@@ -853,3 +853,20 @@ Keeping the list: add new items at the end with the next number, and remove an i
 - Repro: `bugs/u129_float_field_minus_two.p8`: `q.f -= 2.0`: "integer immediate can't have float type", only when
   optimized.
 - Branch: fixed; float instructions are not joined.
+
+**U130. A program with more than 98999 virtual registers can't be compiled for the IR targets**
+- Where: `RegisterPool.next` numbers the registers of the whole program from 1 and stops at 99000, where the syscall
+  registers (99000-99299) start; `RegisterNum` allows only 0-99999, and the VM's register files have 99999 entries.
+- Repro: `bugs/u130_many_registers.p8` (generated: 1600 subroutines of 4 statements): "register pool depleted" on
+  virtual and qemu68k. Numbering from 1 in every subroutine isn't a way out: the VM and the m68k
+  code generator share one register file, and a call is only safe because no two subroutines share a number.
+- Branch: fixed; the pool steps over the syscall registers and goes up to 9999999, the VM's register files grow to
+  what the program uses, and the m68k renumbering and the frame layout skip the syscall registers instead of stopping
+  at 99000.
+
+**U131. In a program with more than 50000 virtual registers, a repeat loop on the VM may never end**
+- Where: `VmProgramLoader` gives the counter of a constant `repeat` loop the registers from 50000 on, avoiding only
+  those of the loop body; a subroutine that the body calls can use the same register and overwrite the counter.
+- Repro: `bugs/u131_vm_loop_counter_register.p8` (generated: 1000 subroutines, 64009 registers, called from a
+  `repeat 2`): on the VM it never ends instead of printing `ok`.
+- Branch: fixed; the counters get the registers after the highest one the program uses.

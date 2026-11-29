@@ -220,7 +220,7 @@ class TestIRTextCodec: FunSpec({
         shouldThrow<IRParseException> { IRTextCodec.parse("loadhr.b r1.b,s0") }
         shouldThrow<IRParseException> { IRTextCodec.parse("loadi.b r1.b,[r2]") }
         shouldThrow<IRParseException> { IRTextCodec.parse("jumpi (r2)") }
-        shouldThrow<IRParseException> { IRTextCodec.parse("load.b r100000.b,#1.b") }
+        shouldThrow<IRParseException> { IRTextCodec.parse("load.b r10000000.b,#1.b") }
         shouldThrow<IRParseException> { IRTextCodec.parse("load.b r1.b,#1.5.b") }
         shouldThrow<IRParseException> { IRTextCodec.parse("loadx.b r1.b,[main.items+fr2.f]") }
         shouldThrow<IRParseException> { IRTextCodec.parse("load.b r1.b,,#1.b") }

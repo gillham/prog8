@@ -63,8 +63,6 @@ class StackFrameLayout(
 
         const val MAX_FRAME_SIZE = 16384      // §3: per-frame limit, far below the 16-bit displacement range
 
-        /** virtual register numbers from here on are reserved for the runtime and cannot be relocated */
-        const val RESERVED_VREG_RANGE_START = 99000
 
         /** frame-pointer offset of the last-pushed (rightmost) argument slot: above saved a5 + return address */
         const val INCOMING_BASE = 8
@@ -94,10 +92,10 @@ class StackFrameLayout(
         var maxFloatReg = 0
         program.forEachInstruction { ins ->
             for (ra in ins.registerAccesses)
-                if (ra.register.isFloat && ra.register.num < RESERVED_VREG_RANGE_START && ra.register.num > maxFloatReg)
+                if (ra.register.isFloat && !RegisterNum.isReserved(ra.register.num) && ra.register.num > maxFloatReg)
                     maxFloatReg = ra.register.num
         }
-        nextPromotedVreg = maxOf(usedRegs.regsTypes.keys.maxOfOrNull { it.number.value } ?: 0, maxFloatReg) + 1
+        nextPromotedVreg = maxOf(usedRegs.regsTypes.keys.filterNot { RegisterNum.isReserved(it.number.value) }.maxOfOrNull { it.number.value } ?: 0, maxFloatReg) + 1
 
         val referencedIn = mutableMapOf<String, MutableSet<String>>()
         val addressTaken = mutableSetOf<String>()
@@ -507,7 +505,8 @@ class StackFrameLayout(
                 val elemDt = if (isParam) isFrameableParameter(v, name, addressTaken, asmTexts)!! else isFrameableVariable(v, name, addressTaken, asmTexts)!!
                 val isPtr = elemDt.isPointer
                 val irType = if (isPtr) IRDataType.POINTER else (irTypeFor(elemDt) ?: continue)
-                if (nextPromotedVreg >= RESERVED_VREG_RANGE_START) continue
+                nextPromotedVreg = RegisterNum.skipReserved(nextPromotedVreg)
+                if (nextPromotedVreg > RegisterNum.MAX) continue
                 val vr = nextPromotedVreg++
                 promoted[name] = vr
                 promotedType[name] = irType
@@ -577,7 +576,7 @@ class StackFrameLayout(
         val vregSlots = mutableMapOf<Int, Int>()
         if (sub.label in reentrant) {
             val vregs = vregsUsedIn(sub)
-            if (vregs.keys.any { it >= RESERVED_VREG_RANGE_START })
+            if (vregs.keys.any { RegisterNum.isReserved(it) })
                 return static()
             val (newCursor, slots) = allocateVregSlots(sub, vregs, cursor)
             cursor = newCursor
@@ -658,16 +657,16 @@ class StackFrameLayout(
         val prologueInstrs = mutableListOf<IRInstruction>()
         if (copyInParams.isNotEmpty()) {
             val used = program.registersUsed()
-            var nextIntScratch = (used.intRegsTypes.keys.maxOfOrNull { it.value } ?: 0) + 1
-            var nextFloatScratch = ((used.floatRegsRead.keys + used.floatRegsWritten.keys).maxOfOrNull { it.value } ?: 0) + 1
-            require(nextIntScratch < RESERVED_VREG_RANGE_START) { "copy-in integer scratch register would collide with reserved vreg range" }
-            require(nextFloatScratch < RESERVED_VREG_RANGE_START) { "copy-in float scratch register would collide with reserved vreg range" }
+            var nextIntScratch = (used.intRegsTypes.keys.filterNot { RegisterNum.isReserved(it.value) }.maxOfOrNull { it.value } ?: 0) + 1
+            var nextFloatScratch = ((used.floatRegsRead.keys + used.floatRegsWritten.keys).filterNot { RegisterNum.isReserved(it.value) }.maxOfOrNull { it.value } ?: 0) + 1
             for (name in copyInParams.sorted()) {
                 val v = program.st.lookup(name) as? IRStStaticVariable ?: continue
                 val elemDt = if (v.dt.isArray) baseToScalar(v.dt.sub!!) else v.dt
                 val irType = elemDt?.let { irTypeFor(it) } ?: continue
                 val offset = paramSlots[name] ?: continue
                 val displacement = paramDisplacements[name] ?: 0
+                nextIntScratch = RegisterNum.skipReserved(nextIntScratch)
+                nextFloatScratch = RegisterNum.skipReserved(nextFloatScratch)
                 val scratch = if (irType == IRDataType.FLOAT) nextFloatScratch++ else nextIntScratch++
                 prologueInstrs += IRInstructions.loadMemory(Opcode.LOADM, irType, scratch, IRMemory.frameDirect(offset, displacement))
                 prologueInstrs += IRInstructions.storeMemory(Opcode.STOREM, irType, scratch, IRMemory.direct(name))

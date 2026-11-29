@@ -7,11 +7,11 @@ Intermediate Representation instructions for the IR Virtual machine.
 
 Specs of the virtual machine this will run on:
 Program to execute is not stored in the system memory, it's just a separate list of instructions.
-100K virtual registers, can be used as 8, 16, 32 or 64 bits. r0-r99999
+10M virtual registers, can be used as 8, 16, 32 or 64 bits. r0-r9999999
     reserved 99000 - 99099 : WORD registers for syscall arguments and response value(s)
     reserved 99100 - 99199 : BYTE registers for syscall arguments and response value(s)
     reseverd 99200 - 99299 : LONG registers for syscall arguments and response value(s)
-100K virtual floating point registers (64 bits double precision)  fr0-fr99999
+10M virtual floating point registers (64 bits double precision)  fr0-fr9999999
 16 MB of memory (on the virtual target). On other targets, memory size and pointer width are target-specific.
 Value stack, max 128 entries of 1 byte each.
 
@@ -852,13 +852,23 @@ value class MemoryAddress(val value: UInt) {
 fun UInt.toAddress(): MemoryAddress = MemoryAddress(this)
 
 /**
- * Inline value class representing a virtual register number (0-99999).
+ * Inline value class representing a virtual register number (0 to [MAX]).
  * Supports comparison with Int and other RegisterNum values.
  */
 @JvmInline
 value class RegisterNum(val value: Int): Comparable<RegisterNum> {
-    init { require(value in 0..99999) { "register number out of range: $value" } }
+    init { require(value in 0..MAX) { "register number out of range: $value" } }
     override fun toString(): String = "r$value"
     override fun compareTo(other: RegisterNum): Int = value.compareTo(other.value)
     operator fun compareTo(other: Int): Int = value.compareTo(other)
+
+    companion object {
+        const val MAX = 9_999_999
+        /** the syscall argument and result registers, see the top of this file */
+        val RESERVED = 99000..99299
+
+        fun isReserved(num: Int) = num in RESERVED
+        /** [num], or the first number after the reserved range when [num] is in it */
+        fun skipReserved(num: Int) = if (num in RESERVED) RESERVED.last + 1 else num
+    }
 }
