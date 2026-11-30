@@ -85,67 +85,16 @@ interface IStatementContainer {
     fun isNotEmpty(): Boolean = statements.isNotEmpty()
 
     fun searchSymbol(name: String): Statement? {
-        // this is called quite a lot and could perhaps be optimized a bit more,
-        // but adding a memoization cache didn't make much of a practical runtime difference...
-        for (stmt in statements) {
-            when(stmt) {
-                is VarDecl -> if(stmt.name==name || stmt.names.contains(name)) return stmt
-                is INamedStatement -> if(stmt.name==name) return stmt
-                is When -> {
-                    stmt.choices.forEach {
-                        val found = it.statements.searchSymbol(name)
-                        if(found!=null)
-                            return found
-                    }
-                }
-                is AnonymousScope -> {
-                    val found = stmt.searchSymbol(name)
-                    if(found!=null)
-                        return found
-                }
-                is Defer -> {
-                    val found = stmt.scope.searchSymbol(name)
-                    if(found!=null)
-                        return found
-                }
-                is IfElse -> {
-                    val found = stmt.truepart.searchSymbol(name) ?: stmt.elsepart.searchSymbol(name)
-                    if(found!=null)
-                        return found
-                }
-                is ForLoop -> {
-                    val found = stmt.body.searchSymbol(name)
-                    if(found!=null)
-                        return found
-                }
-                is RepeatLoop -> {
-                    val found = stmt.body.searchSymbol(name)
-                    if(found!=null)
-                        return found
-                }
-                is WhileLoop -> {
-                    val found = stmt.body.searchSymbol(name)
-                    if(found!=null)
-                        return found
-                }
-                is UntilLoop -> {
-                    val found = stmt.body.searchSymbol(name)
-                    if(found!=null)
-                        return found
-                }
-                is ConditionalBranch -> {
-                    val found = stmt.truepart.searchSymbol(name) ?: stmt.elsepart.searchSymbol(name)
-                    if(found!=null)
-                        return found
-                }
-                is Alias -> if(stmt.alias==name) return stmt
-                else -> {
-                    // NOTE: when other nodes containing AnonymousScope are introduced,
-                    //       these should be added here as well to look into!
-                }
-            }
+        val list = statements
+        if (list is StatementList)
+            return list.searchSymbol(name)
+        for (stmt in list) {
+            if (definesSymbol(stmt, name))
+                return stmt
+            val found = searchNestedSymbol(stmt, name)
+            if (found != null)
+                return found
         }
-
         return null
     }
 
@@ -190,6 +139,82 @@ interface IStatementContainer {
         get() {
             return statements.asSequence().filterIsInstance<INamedStatement>().map { Pair(it.name, it as Statement) }
         }
+}
+
+private fun definesSymbol(stmt: Statement, name: String): Boolean = when (stmt) {
+    is VarDecl -> stmt.name == name || stmt.names.contains(name)
+    is INamedStatement -> stmt.name == name
+    is Alias -> stmt.alias == name
+    else -> false
+}
+
+private fun hasNestedSymbols(stmt: Statement): Boolean = when (stmt) {
+    is When, is AnonymousScope, is Defer, is IfElse, is ForLoop, is RepeatLoop, is WhileLoop, is UntilLoop, is ConditionalBranch -> true
+    else -> false
+}
+
+private fun searchNestedSymbol(stmt: Statement, name: String): Statement? = when (stmt) {
+    is When -> stmt.choices.firstNotNullOfOrNull { it.statements.searchSymbol(name) }
+    is AnonymousScope -> stmt.searchSymbol(name)
+    is Defer -> stmt.scope.searchSymbol(name)
+    is IfElse -> stmt.truepart.searchSymbol(name) ?: stmt.elsepart.searchSymbol(name)
+    is ForLoop -> stmt.body.searchSymbol(name)
+    is RepeatLoop -> stmt.body.searchSymbol(name)
+    is WhileLoop -> stmt.body.searchSymbol(name)
+    is UntilLoop -> stmt.body.searchSymbol(name)
+    is ConditionalBranch -> stmt.truepart.searchSymbol(name) ?: stmt.elsepart.searchSymbol(name)
+    // NOTE: when other nodes containing AnonymousScope are introduced, these should be added here as well to look into!
+    else -> null
+}
+
+/**
+ * A statement list that indexes the names its own statements define, so that [IStatementContainer.searchSymbol]
+ * doesn't scan it for every lookup. The index is rebuilt after any change to the list; nested scopes are searched live.
+ */
+class StatementList(statements: Collection<Statement> = emptyList()) : ArrayList<Statement>(statements) {
+    private var replacements = 0
+    private var indexedVersion = -1
+    private val firstByName = HashMap<String, Int>()
+    private var nestedPositions = IntArray(0)
+
+    // ArrayList.set doesn't count as a modification
+    override fun set(index: Int, element: Statement): Statement {
+        replacements++
+        return super.set(index, element)
+    }
+
+    private fun rebuildIndex() {
+        firstByName.clear()
+        val nested = mutableListOf<Int>()
+        for ((index, stmt) in this.withIndex()) {
+            when (stmt) {
+                is VarDecl -> {
+                    firstByName.putIfAbsent(stmt.name, index)
+                    for (name in stmt.names) firstByName.putIfAbsent(name, index)
+                }
+                is INamedStatement -> firstByName.putIfAbsent(stmt.name, index)
+                is Alias -> firstByName.putIfAbsent(stmt.alias, index)
+                else -> if (hasNestedSymbols(stmt)) nested += index
+            }
+        }
+        nestedPositions = nested.toIntArray()
+        indexedVersion = modCount + replacements
+    }
+
+    /** the same result as the linear search: the first statement in order that defines [name], here or nested */
+    fun searchSymbol(name: String): Statement? {
+        if (indexedVersion != modCount + replacements)
+            rebuildIndex()
+        val direct = firstByName[name] ?: Int.MAX_VALUE
+        for (position in nestedPositions) {
+            if (position > direct)
+                break
+            val found = searchNestedSymbol(this[position], name)
+            if (found != null)
+                return found
+        }
+        return if (direct == Int.MAX_VALUE) null else this[direct]
+    }
 }
 
 interface INameScope: IStatementContainer, INamedStatement {

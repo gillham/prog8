@@ -204,9 +204,12 @@ main {
         compiledLlFile(compileText(LlvmTarget(4), false, terminalSizeProgram, outputDir)).readLines().any { "@prog8_termsize" in it } shouldBe false
     }
 
-    test("a program with more virtual registers than come before the reserved ones runs in a native executable").config(enabledOrReasonIf = requiresNativeLlvm) {
+    test("a program with more virtual registers than come before the reserved ones, and a quad syscall, runs in a native executable").config(enabledOrReasonIf = requiresNativeLlvm) {
         val dir = outputDir.resolve("many-registers").createDirectories()
-        val llFile = compiledLlFile(compileText(hostLlvmTarget, true, manyRegistersProgram, dir))
+        // fileio.tell gives its quad in r99300, a syscall register that the pool must not hand out as well
+        val source = manyRegistersProgram.replace("%zeropage basicsafe", "%import fileio\n%zeropage basicsafe")
+            .replace("        if total != ", "        if fileio.tell(0) != -1\n            sys.exit(2)\n        if total != ")
+        val llFile = compiledLlFile(compileText(hostLlvmTarget, true, source, dir))
         highestOrdinaryRegister(llFile.resolveSibling(llFile.fileName.toString().removeSuffix(".ll") + ".p8ir")) shouldBeGreaterThan RegisterNum.RESERVED.last
         buildAndRun(llFile).first shouldBe 0
     }

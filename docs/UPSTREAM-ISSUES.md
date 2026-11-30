@@ -860,7 +860,8 @@ Keeping the list: add new items at the end with the next number, and remove an i
 - Repro: `bugs/u130_many_registers.p8` (generated: 1600 subroutines of 4 statements): "register pool depleted" on
   virtual and qemu68k. Numbering from 1 in every subroutine isn't a way out: the VM and the m68k
   code generator share one register file, and a call is only safe because no two subroutines share a number.
-- Branch: fixed; the pool steps over the syscall registers and goes up to 9999999, the VM's register files grow to
+- Branch: fixed; the pool steps over the syscall registers (99000-99399 here, with the quad registers 99300-99399
+  that the branch's llvm `fileio` uses) and goes up to 9999999, the VM's register files grow to
   what the program uses, and the m68k renumbering and the frame layout skip the syscall registers instead of stopping
   at 99000.
 
@@ -870,3 +871,21 @@ Keeping the list: add new items at the end with the next number, and remove an i
 - Repro: `bugs/u131_vm_loop_counter_register.p8` (generated: 1000 subroutines, 64009 registers, called from a
   `repeat 2`): on the VM it never ends instead of printing `ok`.
 - Branch: fixed; the counters get the registers after the highest one the program uses.
+
+**U132. Looking up a name scans the whole subroutine, so a large subroutine compiles in quadratic time**
+- Where: `IStatementContainer.searchSymbol` walks a scope's statements in order; a name the subroutine doesn't
+  declare (a block variable, a library routine) is only found after the whole subroutine was scanned, and the AST
+  passes look names up for nearly every expression.
+- Repro: `bugs/u132_u133_large_subroutine.p8` (one subroutine of 4000 statements that use a block variable): 28 s on
+  virtual, about half of it in `searchSymbol`; 1000 statements take 3 s, 2000 take 8 s.
+- Branch: fixed; the statement lists of the parsed modules, blocks and statement blocks are a `StatementList`, which
+  indexes the names its statements define and rebuilds the index after any change; nested scopes are searched as
+  before, so the result is the same. The repro takes 13 s; the generated code is unchanged.
+
+**U133. The IR peephole optimizer takes quadratic time on a large chunk**
+- Where: `IRPeepholeOptimizer.peepholeOptimize` chains its passes with `||` in a `do { } while (changed)`: after the
+  first pass that changes something, all passes start again on the whole chunk, and `collapseConversions` and
+  `fuseLoadExtend` count the registers of the whole chunk each time. A subroutine without branches is one chunk.
+- Repro: `bugs/u132_u133_large_subroutine.p8`: after the U132 fix most of the remaining 13 s is here.
+- Branch: not fixed. Letting every pass handle all its matches and running each pass once per round would help, but
+  it may change the order of the optimizations and so the generated code.

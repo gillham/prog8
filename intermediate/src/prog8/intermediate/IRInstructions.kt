@@ -11,6 +11,7 @@ Program to execute is not stored in the system memory, it's just a separate list
     reserved 99000 - 99099 : WORD registers for syscall arguments and response value(s)
     reserved 99100 - 99199 : BYTE registers for syscall arguments and response value(s)
     reseverd 99200 - 99299 : LONG registers for syscall arguments and response value(s)
+    reserved 99300 - 99399 : QUAD registers for syscall arguments and response value(s)
 10M virtual floating point registers (64 bits double precision)  fr0-fr9999999
 16 MB of memory (on the virtual target). On other targets, memory size and pointer width are target-specific.
 Value stack, max 128 entries of 1 byte each.
@@ -865,7 +866,7 @@ value class RegisterNum(val value: Int): Comparable<RegisterNum> {
     companion object {
         const val MAX = 9_999_999
         /** the syscall argument and result registers, see the top of this file */
-        val RESERVED = 99000..99299
+        val RESERVED = 99000..99399
 
         fun isReserved(num: Int) = num in RESERVED
         /** [num], or the first number after the reserved range when [num] is in it */

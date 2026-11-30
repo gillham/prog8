@@ -7,7 +7,7 @@ import prog8.intermediate.*
 // renumbering every sub's vregs into a compact per-sub range shrinks the program-wide register
 // file and the BSS derived from it.
 //
-// Reserved vregs (99000-99299, syscall slots) keep their numbers; sub ranges start above the highest
+// Reserved vregs (99000-99399, syscall slots) keep their numbers; sub ranges start above the highest
 // number used outside subroutines, so they can never collide. Different subs intentionally share
 // numbers: every consumer of vreg-number-keyed state is per-subroutine (allocation map, spill slots,
 // callee-saved sets, d0 cache). Within one sub, ints and floats are compacted into disjoint ranges

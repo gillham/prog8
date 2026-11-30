@@ -7,6 +7,7 @@ import org.antlr.v4.runtime.tree.TerminalNode
 import prog8.ast.FatalAstException
 import prog8.ast.Module
 import prog8.ast.Node
+import prog8.ast.StatementList
 import prog8.ast.SyntaxError
 import prog8.ast.expressions.*
 import prog8.ast.statements.*
@@ -49,14 +50,14 @@ class Antlr2KotlinVisitor(val source: SourceCode, private val target: ICompilati
         tokens.leadingBlockCommentsBefore(ctx.start.tokenIndex).joinToString("\n").ifEmpty { null }
 
     override fun visitModule(ctx: ModuleContext): Module {
-        val statements = ctx.module_element().mapTo(mutableListOf()) { it.accept(this) as Statement }
+        val statements = ctx.module_element().mapTo(StatementList()) { it.accept(this) as Statement }
         return Module(statements, ctx.toPosition(), source)
     }
 
     override fun visitBlock(ctx: BlockContext): Block {
         val name = getname(ctx.identifier())
         val address = (ctx.integerliteral()?.accept(this) as NumericLiteral?)?.number?.toUInt()
-        val statements = ctx.block_statement().mapTo(mutableListOf()) { it.accept(this) as Statement }
+        val statements = ctx.block_statement().mapTo(StatementList()) { it.accept(this) as Statement }
         return Block(name, address, statements, source.isFromLibrary, ctx.toPosition(), leadingBlockComment(ctx))
     }
 
@@ -640,7 +641,7 @@ class Antlr2KotlinVisitor(val source: SourceCode, private val target: ICompilati
     }
 
     override fun visitStatement_block(ctx: Statement_blockContext): AnonymousScope {
-        val statements = ctx.statement().mapTo(mutableListOf()) { it.accept(this) as Statement }
+        val statements = ctx.statement().mapTo(StatementList()) { it.accept(this) as Statement }
         return AnonymousScope(statements, ctx.toPosition())
     }
 

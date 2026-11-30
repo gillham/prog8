@@ -1,6 +1,6 @@
 ; Handle-based file I/O for the llvm64 target, with the C library of the host: any number of files can be open at the same time.
 ; A handle is the C library's FILE pointer, and 0 means no file; the routines accept a 0 handle, as described with each of them.
-; Note: quads are in r99300, as the registers that the IR reserves for syscalls (r99000-r99299) have no quad range.
+; Note: quads are in r99300, the first of the quad registers that the IR reserves for syscalls (r99300-r99399).
 
 fileio {
     %option no_symbol_prefixing, ignore_unused
