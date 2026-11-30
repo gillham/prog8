@@ -2,7 +2,7 @@
 
 Bugs found while working on the `llvm` branch that are also on `master` and have nothing to do with the llvm targets
 or quad support. Each repro was checked on a compiler built from `master` at `8bcd17674`, the virtual and cx16 targets,
-and all of them still fail on `master` at `a68b7138e`.
+and all of them still fail on `master` at `2a57b4d2a`.
 "Branch" says whether `llvm` already has a fix that could be sent upstream.
 
 Keeping the list: add new items at the end with the next number, and remove an item once its repro passes on `master`.
@@ -88,12 +88,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
 **U14. `wavfile` doesn't compile on virtual**
 - Repro: `%import wavfile`: `indexing requires an iterable, address long, or pointer variable`.
 - Branch: fixed, `^^ubyte @zp header` and `data_offset = (header - wav_data) as uword + 8`; 4 bytes smaller on cx16.
-
-**U15. virtual `compression` doesn't compile, and `decode_rle` decodes wrongly**
-- Repro: `%import compression` on virtual: `return value type long doesn't match subroutine return type uword`
-  (`cx16.r0 = target`). `decode_rle` also branches with `if_neg` right after loading a byte, but the IR doesn't set the
-  flags on a load, so a repeat run is copied as literal bytes, past the end of the target buffer.
-- Branch: fixed, typed locals, `(target - orig) as uword` and `if cx16.r2L >= 128`.
 
 **U16. virtual `strings.contains` and `diskio.f_readline` depend on undefined status flags**
 - `contains` reads the carry after `find()` returns. `f_readline` tests `if_z` after `size++` for its length limit,

@@ -495,7 +495,18 @@ internal class FunctionLowering(val builder: LlvmFunctionBuilder, val sub: IRSub
         is ImmediateOperand.Integer -> integerConstant(immediate.value.toLong(), type)
         is ImmediateOperand.QuadValue -> integerConstant(immediate.value, type)
         is ImmediateOperand.FloatValue -> floatConstant(immediate.value)
-        is ImmediateOperand.SymbolAddress -> convert(symbolAddress(immediate.symbol, immediate.offset), type)
+        is ImmediateOperand.SymbolAddress -> convert(symbolImmediate(immediate.symbol, immediate.offset), type)
+    }
+
+    /** An immediate `#name`: the value of a constant, else the address of the symbol. */
+    fun symbolImmediate(name: String, offset: Int = 0): LlvmValue {
+        val value = builder.symbols.constantValues[name] ?: return symbolAddress(name, offset)
+        return when {
+            offset == 0 -> value
+            value.type == LlvmType.Ptr -> LlvmValue.ConstantGep(LlvmType.I8, value, listOf(LlvmValue.IntConstant(offset.toLong(), builder.mapper.intPtr)))
+            value is LlvmValue.IntConstant -> LlvmValue.IntConstant(value.value + offset, value.type)
+            else -> throw IllegalArgumentException("${sub.label} adds an offset to the constant $name")
+        }
     }
 
     fun symbolAddress(name: String, offset: Int = 0): LlvmValue {

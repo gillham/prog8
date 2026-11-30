@@ -829,13 +829,11 @@ internal class AssignmentGen(private val codeGen: IRCodeGen, private val exprGen
                             if(ptrWithOffset.operator=="+" && ptrWithOffset.left is PtIdentifier) {
                                 val constOffset = (ptrWithOffset.right as? PtNumber)?.number?.toInt()
                                 if(constOffset in 0..65535) {
-                                    val ptrIdentifier = ptrWithOffset.left as PtIdentifier
-                                    val dt = codeGen.pointerBaseDt(ptrIdentifier.type)
-                                    val pointerReg = codeGen.registers.next(dt)
-                                    result += IRCodeChunk(null, null).also {
-                                        it += IRInstructions.loadMemory(Opcode.LOADM, dt, pointerReg, IRMemory.direct(ptrIdentifier.name))
-                                        it += IRInstructions.storeMemory(Opcode.STOREI, IRDataType.BYTE, valueRegister, IRMemory.indirect(pointerReg, constOffset!!))
-                                    }
+                                    // load the pointer through the normal identifier translation, and fold the
+                                    // constant offset into the indirect store's displacement
+                                    val ptrTr = exprGen.translateExpression(ptrWithOffset.left)
+                                    addToResult(result, ptrTr, ptrTr.resultReg, -1)
+                                    addInstr(result, IRInstructions.storeMemory(Opcode.STOREI, IRDataType.BYTE, valueRegister, IRMemory.indirect(ptrTr.resultReg, constOffset!!)), null)
                                     return result
                                 }
                             }

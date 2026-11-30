@@ -96,6 +96,56 @@ under a heading says that it was looked at. One line for each change, with the c
 
 ## Entries
 
+## master a68b7138e .. 2a57b4d2a, merged 2026-11-29
+
+### Language and grammar
+nothing
+
+### Builtin functions
+nothing
+
+### Library
+- `compression.encode_rle` is in the new `shared_prog8_compression.p8`, in plain Prog8 and rewritten (same signature
+  and output); m68k targets get it too. The virtual `decode_rle` tests `>= 128` instead of `if_neg` (3fb251fd2)
+
+### IR
+- a byte load or store at a pointer variable plus a constant offset loads the pointer with the normal identifier
+  translation, at its full width (`loadm.p` for a pointer), and puts the offset in the displacement (3fb251fd2)
+
+### Errors and warnings
+nothing
+
+### Command line
+nothing
+
+### Conventions of 6502 programs
+nothing
+
+### Bugs fixed
+- on the 32-bit targets, `@(p + 1)` read the pointer variable as a word (3fb251fd2)
+- U15 (virtual `compression` didn't compile, and `decode_rle` branched on flags a load doesn't set) passes on
+  `master` now, fixed by 3fb251fd2; removed from `docs/UPSTREAM-ISSUES.md`. The branch keeps its own `decode_rle`
+  (see below)
+- checked on `master` at 2a57b4d2a: all repros of `bugs/check.py`; only U15 passes. The repros that need an emulator
+  (U31, U40, U49, U59, U62, U63, U66, U69, U71, U73, U74, U76, U80, U82-U87, U90, U92) give the same .asm as on
+  `master` at a68b7138e
+
+### LLVM branch only
+- conflicts in `AssignmentGen.kt` and `ExpressionGen.kt`: upstream's fix taken; the branch's `pointerBaseDt`, which
+  did the same for these two cases and is used nowhere else, is removed
+- with upstream's fix, `p[1]` of a pointer promoted to a constant (`^^ubyte p = &&regs`) becomes `load.p r,#p`, an
+  immediate of the constant: `codeGenLlvm` lowered that as the address of the constant's global instead of its value,
+  as the VM reads it. An immediate `#name` of a constant is its value now (`LlvmDataSymbols.constantValues`)
+- conflict in `virtual/compression.p8`: the branch's version kept, which imports `shared_hosted_compression.p8` (also
+  used by llvm16, llvm32 and llvm64). That keeps its `decode_rle` (pointer locals, so it works with 64-bit pointers);
+  its `encode_rle` is replaced by upstream's through `%import shared_prog8_compression`
+- conflict in `TestStackFrameLocals.kt`: both new tests kept
+- conflict in the symbol dumps: regenerated; the version is 14.0 now (`14.0-llvm.1`)
+
+### Nothing for p8p8
+- `fileformats.rst` and other docs, the pamphlet, Amiga examples (`izx0reader` renamed `izxreader`, `3d`,
+  `window3d`) and scripts (`amiga-export-izx0.py` renamed `amiga-export-izx.py`, `amigacc` removed, `cx16images.py`)
+
 ## master a3850d7fd .. a68b7138e, merged 2026-11-28
 
 ### Language and grammar

@@ -38,7 +38,7 @@ internal fun FunctionLowering.lowerMemory(ins: IRInstruction) {
             val dest = ins.requireDest()
             val immediate = ins.requireImmediate()
             // the whole address, which a LONG register can hold
-            write(dest, if (immediate is ImmediateOperand.SymbolAddress) symbolAddress(immediate.symbol, immediate.offset) else immediate(ins, typeOf(dest.type)))
+            write(dest, if (immediate is ImmediateOperand.SymbolAddress) symbolImmediate(immediate.symbol, immediate.offset) else immediate(ins, typeOf(dest.type)))
         }
         Opcode.LOADR -> write(ins.requireDest(), readWide(ins.requireSrcA()))
         Opcode.LOADM, Opcode.LOADX, Opcode.LOADI -> ins.requireDest().let { write(it, loadMemory(ins, it.register.toString())) }

@@ -116,7 +116,8 @@ internal class LlvmGlobalEmitter(private val program: IRProgram, private val sta
             val type = mapper.storageType(variable.dt, variable.length)
             StackLocal(variable.name, stackLocals.getValue(variable.name), type, initializer(variable, type))
         }
-        return LlvmDataSymbols(addresses, memoryMappedClusters, pointerArrays, indirectEntries, locals.groupBy { it.subroutine }, realAddressed)
+        return LlvmDataSymbols(addresses, memoryMappedClusters, pointerArrays, indirectEntries, locals.groupBy { it.subroutine }, realAddressed,
+            st.allConstants().associate { it.name to constantValue(it) })
     }
 
     /**
@@ -306,15 +307,19 @@ internal class LlvmGlobalEmitter(private val program: IRProgram, private val sta
     }
 
     private fun constantGlobal(constant: IRStConstant): LlvmGlobal {
+        val value = constantValue(constant)
+        return LlvmGlobal(constant.name, value.type, value, isConstant = true, linkage = LlvmLinkage.INTERNAL)
+    }
+
+    private fun constantValue(constant: IRStConstant): LlvmValue {
         val number = constant.value
         val slab = constant.memorySlabName
-        val value = when {
+        return when {
             number != null -> scalarConstant(constant.dt.base, number, constant.quadBits)
             // an address, so a ptr whatever its Prog8 type; the IR code uses the slab symbol itself, never this global
             slab != null -> memorySlabAddress(slab, constant.name)
             else -> throw IllegalArgumentException("constant ${constant.name} has neither a value nor a memory slab")
         }
-        return LlvmGlobal(constant.name, value.type, value, isConstant = true, linkage = LlvmLinkage.INTERNAL)
     }
 
     private fun memorySlabAddress(slab: String, user: String): LlvmValue {
@@ -365,7 +370,9 @@ internal class LlvmDataSymbols(
     /** The variables that live in a stack slot of their subroutine, by subroutine label. */
     val stackLocals: Map<String, List<StackLocal>> = emptyMap(),
     /** The addresses of the memory-mapped variables that use their real address instead of backing storage. */
-    val realAddressed: Map<String, Long> = emptyMap()
+    val realAddressed: Map<String, Long> = emptyMap(),
+    /** The values of the constants: an immediate `#name` of a constant is its value, as on the VM, not its address. */
+    val constantValues: Map<String, LlvmValue> = emptyMap()
 ) {
     /** The backing storage of absolute [address] when a memory-mapped variable covers it (the IR accesses those by address), else null. */
     fun memoryMappedAddress(address: Long): LlvmValue? = memoryMapped.addressOf(address)

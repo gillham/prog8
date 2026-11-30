@@ -79,20 +79,21 @@ modules. Import them the same way as any other library::
     Disk objects, free lists and tooltypes. 
 
 ``iffparse`` (``iffparse.library``)
-    Parsing IFF files. Requires Kickstart 2.0 or newer.
+    Parsing IFF files. Requires Kickstart 2.0 or newer. Opened on demand.
 
 ``lowlevel`` (``lowlevel.library``)
     Cache control, interrupt and timer related calls. Requires Kickstart 2.0 or newer.
+    Opened on demand.
 
 ``arexx`` (``rexxsyslib.library``)
-    ARexx scripting support. Requires Kickstart 2.0 or newer.
+    ARexx scripting support. Requires Kickstart 2.0 or newer. Opened on demand.
 
 ``asyncio`` (``asyncio.library``)
-    Asynchronous file IO.
+    Asynchronous file IO. Opened on demand.
 
 ``asllib`` (``asl.library``)
     Standard requesters: file, font and screen-mode. Requires Kickstart 2.0 or newer.
-    See ``examples/amiga/aslfile.p8``.
+    Opened on demand. See ``examples/amiga/aslfile.p8``.
 
 ``diskfont`` (``diskfont.library``)
     Loading and using fonts from disk. Opened on demand.
@@ -107,7 +108,7 @@ modules. Import them the same way as any other library::
     ``SDTA_*`` / ``TDTA_*`` / ``ADTA_*`` tags.
     On OS 3.1, sound metadata includes sample length, period, volume and cycles; exact sample
     rate is not exposed by the V40 sound datatype.
-    See ``examples/amiga/datatype.p8``.
+    Opened on demand. See ``examples/amiga/datatype.p8``.
 
 **Devices and hardware**
 
@@ -420,8 +421,10 @@ modules. Import them the same way as any other library::
 
 ``sound``
     Direct Paula audio: hardware-banging 4-channel 8-bit PCM playback with no
-    OS involved, to be used after ``custom.grab_system()``. Plays samples once,
-    looped, as 14-bit channel pairs, or as double-buffered gapless streams.
+    OS involved, to be used after ``custom.grab_system()``. Samples are
+    signed 8-bit two's-complement bytes. Plays samples once, looped, as
+    14-bit channel pairs (the high and low bytes supplied as two separate
+    signed 8-bit sample buffers), or as double-buffered gapless streams.
     All sample data must be in CHIP RAM. One-shot samples must start with a
     single zero word; after the sample ends Paula loops on that word, so the
     channel falls silent. ``is_playing`` and ``stream_ready`` poll the audio
@@ -556,7 +559,7 @@ These are not part of the NDK and were added by hand:
   ``SafeSetOutlinePen()`` and ``SafeSetWriteMask()``.
 - ``intuition`` - ``GetScreenViewPort()``, ``GetScreenRastPort()`` and
   ``GetScreenBitMap()`` reach the structures embedded in a ``Screen``.
-- ``arexx``, ``iffparse``, ``lowlevel``, ``asllib`` - the ``openlib()`` /
+- ``arexx``, ``iffparse``, ``asyncio``, ``lowlevel``, ``asllib`` - the ``openlib()`` /
   ``closelib()`` pairs used to open these libraries on demand.
 
 Tweaks applied by the generator
@@ -663,9 +666,11 @@ additions:
   ``stack_size()``; ``die()`` shows an Intuition alert, ``exit()`` passes a
   word in D0, ``memsetw``/``memsetl`` require alignment, and
   ``set_carry``/``clear_carry`` also manage the X flag.
-- ``wavfile`` - Paula helpers convert 8-bit unsigned and 16-bit little-endian
-  samples to Paula's signed/big-endian format, and ``sound.set_freqvol()``
-  converts a sample rate to a Paula period.
+- ``wavfile`` - Paula helpers sign-flip 8-bit unsigned WAV samples and
+  byte-swap 16-bit signed little-endian samples to the signed 8-bit and
+  native big-endian layouts the playback paths use; mono and stereo variants
+  are provided, and ``sound.set_freqvol()`` converts a sample rate to a Paula
+  period. See :ref:`fileformats` for the WAV support overview.
 
 A few more cross-target modules (``compression``, ``conv``, ``coroutines``,
 ``lineclip`` and ``strings``) ship a separate m68k implementation but expose

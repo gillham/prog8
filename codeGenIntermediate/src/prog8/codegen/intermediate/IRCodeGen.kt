@@ -42,16 +42,6 @@ class IRCodeGen(
     internal val addressDt: IRDataType
         get() = addressDtFor(options.compTarget)
 
-    /** The IR type to load a variable with that holds the base address of a memory access; typed pointers load at full size. */
-    internal fun pointerBaseDt(variableType: DataType): IRDataType = when {
-        options.compTarget.POINTER_MEM_SIZE <= 2u -> IRDataType.WORD
-        variableType.isPointer -> IRDataType.POINTER
-        // a long can only hold a whole address where pointers are 4 bytes
-        variableType.isLong -> if (options.compTarget.POINTER_MEM_SIZE == 4u) IRDataType.POINTER else IRDataType.LONG
-        variableType.isUnsignedQuad && options.compTarget.POINTER_MEM_SIZE == 8u -> IRDataType.POINTER
-        else -> IRDataType.WORD
-    }
-
     fun generate(): IRProgram {
         val translateTiming = CompilationTimings.mark()
         // The pure "virtual" (VM) target doesn't need symbol prefixing because the VM

@@ -1696,4 +1696,23 @@ main {
         lines.filter { logical.containsMatchIn(it) }
             .filter { addressRegister.matches(it.substringBefore(';').trim().substringAfterLast(',').substringAfterLast(' ').trim()) } shouldBe emptyList()
     }
+
+    test("pointer plus constant keeps the pointer at full width in the IR") {
+        val src = """
+main {
+    sub start() {
+        pointer m = memory("b", 8, 0)
+        ^^ubyte p = m as ^^ubyte
+        @(p + 1) = 'B'
+        ubyte v = @(p + 2)
+        v = v
+    }
+}
+"""
+        val (_, ir) = compile(src, Qemu68kTarget())
+        val irSlice = subIr(ir, "p8b_main.p8s_start")
+        // both the const-offset store and load must read the local pointer as POINTER (32 bit), not WORD
+        Regex("""loadm\.p r\d+\.p,\[frame:-?\d+]""").findAll(irSlice).count() shouldBe 2
+        irSlice.contains("loadm.w ") shouldBe false
+    }
 })
