@@ -366,9 +366,8 @@ class VmProgramLoader {
                 return@forEachChunk
             val label = chunk.label ?: return@forEachChunk
             val stripped = SymbolNames.stripPrefixes(label)
-            artificialLabelAddresses.getOrPut(stripped) {
-                0x1000000u + artificialLabelAddresses.size.toUInt()
-            }
+            if (!artificialLabelAddresses.containsKey(stripped))
+                artificialLabelAddresses[stripped] = 0x1000000u + artificialLabelAddresses.size.toUInt()
         }
     }
 

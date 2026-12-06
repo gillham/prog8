@@ -40,7 +40,8 @@ Community
 ^^^^^^^^^
 Most of the development on Prog8 and the use of it is currently centered around
 the `Commander X16 <https://www.commanderx16.com/>`_ retro computer.
-However, the other compiler targets are also still worked on,  most notably the C64 target where it all started with!
+However, the other compiler targets are also still worked on,  most notably the C64 target where it all started with,
+and the Amiga targets (amiga500, amiga1200) that arrived with Prog8 14.0.
 
 .. index:: Discord
 
@@ -267,6 +268,14 @@ the current language syntax. It currently supports:
 Be aware that the server only parses the source; it does not run the compiler's semantic analysis,
 type checking or code generation. Features that rely on that deeper information, such as
 semantically accurate diagnostics, are not available yet and will be improved over time.
+
+**Commander X16 source debugging:** The community
+`BitMagic X16 Prog8 extension <https://marketplace.visualstudio.com/items?itemName=Yazwh0.bitmagic-x16prog8>`_
+adds Prog8-line breakpoints, stepping, a call stack and typed variable views in
+the BitMagic emulator. It is also available on
+`Open VSX <https://open-vsx.org/extension/Yazwh0/bitmagic-x16prog8>`_ for editors
+that use that registry, such as VSCodium. The extension requires Java 17 or later
+and 64tass.
 
 .. index:: pair: Tools; CTags
 

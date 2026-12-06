@@ -6,12 +6,8 @@ Future Things and Ideas
 - extend the ``-gendoc`` command to generate user reference documentation from Markdown docstrings; see ``ideas/markdown-docstrings-and-reference-docs.md`` for the plan.
 - add float support to the configurable compiler targets. Restrictions: just have "cbm-style floats" as an option (to that it can slot into the current float codegen), where "all" you have to specify is the addresses of AYINT and GIVAYF and FADDT and all their friends.
 - Change scoping rules for qualified symbols so that they don't always start from the root but behave like other programming languages (look in local scope first), maybe only when qualified symbol starts with '.' such as: .local.value = 33, or the other way around? i.e. require new syntax to explicitly look up from global scope. That would give a backwards compatible solution. See ideas/scoping-qualified-symbols.md for a brevity-focused exploration (opt-in `.a.b` local-first, `a.b` stays global; `::a.b` reserved for future flip).
-- implement the signed remainder byte and word routines on 6502 old codegen (the experimental new 6502 backend also does not have them yet)
-- implement the signed divmod byte and word routines on 6502 old codegen (the experimental new 6502 backend also does not have them yet)
-- complete signed divmod support in the experimental new 6502 codegen:
-  - ``sdivModRegisters`` is a bare ``TODO`` and throws if reached. Normal 6502 source is currently rejected earlier by ``BuiltinFuncGen.funcDivmod``.
-  - ``sdivModImmediate`` delegates to the unsigned ``divModImmediate`` path. If reached, a runtime signed dividend with an immediate divisor gets incorrect results; fully constant calls such as ``divmod__byte(-7, 3)`` are folded separately.
-- sign-correct the saved ``_remainder`` in ``prog8_math.divmod_b_asm``; it currently fixes only the quotient sign, and the saved remainder is not currently read by codegen.
+- implement the signed remainder byte and word routines on 6502 old codegen (the experimental new 6502 backend also does not have them yet).
+- implement signed divmod byte and word support for the 6502 targets, and sign-correct the saved ``_remainder`` in ``prog8_math.divmod_b_asm``. A validated solution (including the truncating-division sign rules, the required routine changes and testing notes) is recorded in ``ideas/fix-divmod-signed.md``; revisit for a future compiler version.
 - add automated validation for m68k ``asmsub`` clobber declarations, including user and third-party assembly bodies (declared asmsubs use precise per-call forbidding; bodies without usable metadata conservatively destroy the whole allocatable pool).
 - the c64 sprite multiplexer still needs adjustments to make it smooth, it lacks a proper raster event scheduler.
 - constant addresses wider than 32 bits are rejected with an error on llvm64 (pointer literals are LONG); only computed 64-bit addresses work.
@@ -44,8 +40,12 @@ Romable (%option romable)
   - ``forOverBytesRangeStepGreaterOne`` (byte, abs(step)>=2)
   - ``forOverWordsRangeStepGreaterOne`` (word, step>=2)
   - ``forOverWordsRangeStepGreaterOneDescending`` (word, step<=-2)
-- BuiltinFunctionsAsmGen: ``callfar`` / ``callfar2`` with non-const bank/addr. Uses self-modifying ``sta +0`` / ``sty +1`` to patch JSRFAR operands. Needs a RAM trampoline approach (copy stub with variable args into RAM, JSR to that).
-- FunctionCallAsmGen: subroutine with a variable bank (``@bank``). Same JSRFAR operand patching issue; making this work in romable mode requires the RAM trampoline approach.
+- ``callfar`` / ``callfar2`` with non-const bank/addr, in both 6502 backends. BuiltinFunctionsAsmGen (classic codegen) patches the JSRFAR operands with self-modifying ``sta +0`` / ``sty +1``; the new6502 codegen does the same in ``InstrControl.kt`` (``translateSyscallCallfar`` / ``translateSyscallCallfar2``). ROMable mode already rejects this up front in ``AstChecker`` ("callfar with a non-constant bank or address has no ROMable code generation"), so support needs the RAM trampoline approach (copy a stub with variable args into RAM, JSR to that).
+- Subroutine with a variable bank (``@bank``), in both 6502 backends. FunctionCallAsmGen (classic codegen) patches the JSRFAR bank operand and has an unreachable ``TODO`` safety net; the new6502 codegen emits the same self-modifying patch for ``CallTarget.BankedVariable`` in ``InstrControl.kt``. ROMable mode already rejects this in ``AstChecker`` ("variable bank extsub has no romable code-generation"), so the missing piece is the same RAM trampoline.
+- Standard library ``asmsub`` routines that self-modify are not detected in ROMable mode (the compiler cannot inspect assembly bodies), so a ROM build can silently include them. They need ROM-safe variants, or a way to reject them when ``%option romable`` is active:
+  - ``compression.decode_rle_srcfunc`` (patches three ``jsr`` operands) and ``compression.decode_zx0`` (patches ``zx0_winptr``); no ROM-safe variant exists yet. ``decode_rle`` itself is safe.
+  - ``strings.pattern_match`` and ``pattern_match_nocase`` (patch the pattern pointers and the lowercase routine); no ROM-safe variant.
+  - ``math.randword`` / ``randbyte`` and the wrappers that use them (``rnd``, ``rndw``, ``rndseed``, ``randrange``, ``randrangew``). ``_rom`` variants exist, but ROMable mode does not switch to them and nothing warns when the non-ROM one is called.
 
 
 IR/VM

@@ -1407,7 +1407,7 @@ private fun LlvmFunctionBuilder.loadHelper(): LlvmFunction {
             LlvmInstruction.Call(null, libc(Libc.FSEEK), listOf(file, start, cIntConstant(SEEK_SET)), mapper.cInt),
             LlvmInstruction.BinaryOp(BinaryOperator.SUB, rest, end, start),
             if (fileOffset == sizeT) null else LlvmInstruction.Cast(if (fileOffset.bitWidth!! > sizeT.bitWidth!!) CastOperator.TRUNC else CastOperator.SEXT,
-                size as LlvmValue.Local, rest, sizeT),
+                size, rest, sizeT),
             LlvmInstruction.Call(count, libc(Libc.FREAD), listOf(address, LlvmValue.IntConstant(1, sizeT), size, file), sizeT),
             LlvmInstruction.GetElementPtr(next, LlvmType.I8, address, listOf(count), inBounds = false),
             // reading on at the end sets the error flag for a directory, as reading it did before

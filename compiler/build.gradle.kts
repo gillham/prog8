@@ -22,7 +22,7 @@ dependencies {
     implementation(project(":codeGenIntermediate"))
     implementation(project(":intermediate"))
     implementation(project(":virtualmachine"))
-    implementation("com.github.ajalt.clikt:clikt:5.1.0") {
+    implementation("com.github.ajalt.clikt:clikt:5.2.1") {
         exclude(group = "com.github.ajalt.mordant", module = "mordant")
     }
     implementation("com.github.ajalt.mordant:mordant-core:3.1.1")
@@ -130,7 +130,7 @@ tasks.compileJava {
 
 // Copies the shadow distribution to ~/.local (or the directory of -PlocalPrefix=...) as prog8c-llvm, so that compiler
 // stays usable while the build rebuilds. "gradle build installLocal" only installs a compiler whose tests passed.
-val installLocal by tasks.registering {
+tasks.register("installLocal") {
     dependsOn(tasks.installShadowDist)
     mustRunAfter(tasks.build, tasks.test)
     doLast {

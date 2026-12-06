@@ -290,7 +290,7 @@ internal class LlvmFunctionBuilder(val program: IRProgram, val symbols: LlvmData
     /** The global that stands in for calling convention slot [slot]; integer and float registers get separate globals. */
     fun hardwareSlot(slot: CallingConventionSlot, float: Boolean): LlvmValue.Global {
         val name = if (float) ".slot.f${slot.value}" else ".slot.s${slot.value}"
-        hardwareSlots.getOrPut(name) {
+        hardwareSlots.computeIfAbsent(name) {
             val type = if (float) mapper.floatType else LlvmType.I64
             LlvmGlobal(name, type, LlvmValue.ZeroInitializer(type), isConstant = false, linkage = LlvmLinkage.INTERNAL)
         }
@@ -317,13 +317,13 @@ internal class LlvmFunctionBuilder(val program: IRProgram, val symbols: LlvmData
     fun mul16Upper(): LlvmValue.Global = runtimeGlobal(".math.mul16_upper", LlvmType.I16)
 
     fun runtimeGlobal(name: String, type: LlvmType, constant: Boolean = false): LlvmValue.Global {
-        runtimeGlobals.getOrPut(name) { LlvmGlobal(name, type, LlvmValue.ZeroInitializer(type), isConstant = constant, linkage = LlvmLinkage.INTERNAL) }
+        runtimeGlobals.computeIfAbsent(name) { LlvmGlobal(name, type, LlvmValue.ZeroInitializer(type), isConstant = constant, linkage = LlvmLinkage.INTERNAL) }
         return LlvmValue.Global(name)
     }
 
     /** A constant zero-terminated string of the generated code itself, such as an fopen() mode. */
     fun runtimeString(name: String, text: String): LlvmValue.Global {
-        runtimeGlobals.getOrPut(name) {
+        runtimeGlobals.computeIfAbsent(name) {
             val bytes = LlvmValue.StringConstant(text + "\u0000")
             LlvmGlobal(name, bytes.type, bytes, isConstant = true, linkage = LlvmLinkage.PRIVATE, unnamedAddr = true)
         }

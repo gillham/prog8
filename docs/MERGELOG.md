@@ -96,6 +96,65 @@ under a heading says that it was looked at. One line for each change, with the c
 
 ## Entries
 
+## master 2a57b4d2a .. ebb3cf8c5, merged 2026-12-06
+
+### Language and grammar
+nothing
+
+### Builtin functions
+nothing
+
+### Library
+- Amiga: new modules `sockets` (bsdsocket.library) and `usergroup` (usergroup.library), with the library bases
+  `sys.SocketBase` and `sys.UserGroupBase`, opened on demand and closed at exit (ebb3cf8c5)
+
+### IR
+nothing
+
+### Errors and warnings
+- `p.field` of a struct instance variable `p` is no longer "ambiguous symbol name, block name expected but found
+  variable" (3ed627e5c)
+
+### Command line
+nothing
+
+### Conventions of 6502 programs
+nothing
+
+### Bugs fixed
+- `p.ptr^^` of a pointer field of a struct instance variable (read, written, or through an alias) used the pointer
+  field itself (3ed627e5c); a `defer` that uses such a field is checked for subroutine-local state (3ed627e5c)
+- `on x goto` with an array selector inside a loop body crashed; nested variable declarations are hoisted in a
+  separate pass now, `NestedVarDeclHoisting`, which also runs after later rewrites (a932da220)
+- comparing a constant-index element of a split word array with `<`, `<=`, `>` or `>=` on 6502 (ee91dc899)
+- a module-level `%assert` that calls a builtin function crashed in `CallGraph` (e901a5a35)
+- `b != false`, `b == false` and `b != true` of booleans are simplified like `b == true` (ba4353e0e)
+- U34, U102 and U127 pass on `master` now (ee91dc899, e901a5a35, 3ed627e5c) and are removed from
+  `docs/UPSTREAM-ISSUES.md`; the branch takes upstream's fixes (see below)
+- U128: the swap of struct variables in a nested scope no longer crashes on `master` (a932da220); the NullPointerException
+  for an element of a pointer field and the name clash of `swaptmp0` remain, so the item and its repro are narrowed
+- checked on `master` at ebb3cf8c5: all repros of `bugs/check.py`; only U34, U102, U127 and U128 pass. The repros that
+  need an emulator (U31, U40, U49, U59, U62, U63, U66, U69, U71, U73, U74, U76, U80, U82-U87, U90, U92) give the same
+  code as on `master` at 2a57b4d2a
+
+### LLVM branch only
+- conflicts in `AssignmentGen.kt`, `ExpressionGen.kt` and `PointerAssignmentsGen.kt`: upstream's U127 fix taken, which
+  has the same conditions as the branch's; the `startpointer is PtIdentifier` test is gone, as it is always true
+- U34: the branch's `!e.splitWords` in `AsmGen.tryGetStaticAddress` removed, upstream returns null earlier for a split
+  array. U102: the branch's change to `CallGraph.usedBlocks` reverted, upstream skips builtin placeholders
+- U128: the branch keeps its `CodeDesugarer.after(Swap)` (`prog8_swaptmp_N` in the subroutine, an error for an element
+  of a pointer field), next to upstream's hoisting
+- Kotlin 2.5.0: its new warnings in branch-only code fixed (an unused `getOrPut` result, redundant `!!`, a cast and a
+  safe call, and the deprecated `tasks.registering` of `installLocal`)
+- conflicts in `TestStructInstances.kt` and `TestAssertDirective.kt`: the tests of both sides kept; in `AGENTS.md`: the
+  branch's symbol dump list with upstream's Kotlin 2.5; in the language server's module list: `trs80` and `usergroup`
+- the version is upstream's development version, `14.1-SNAPSHOT-llvm.1`
+
+### Nothing for p8p8
+- Kotlin 2.5.0, Gradle wrapper, clikt and CI updates, the agent skill and review prompt, the pamphlet and other docs
+  (known parser limitations in `structpointers.rst`), Amiga examples (`iff`, `izxreader`, `nettest`), the IZX image
+  format (EHB and HAM) and `scripts/amiga-export-izx.py`, `scripts/amigalibs2prog8.py`, and two notes in `ideas/`
+
 ## master a68b7138e .. 2a57b4d2a, merged 2026-11-29
 
 ### Language and grammar

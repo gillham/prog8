@@ -550,14 +550,14 @@ jump p8_label_gen_2
                             when (nextInstr.opcode) {
                                 Opcode.INC -> {
                                     // INC after ADD or SUB
-                                    val newValue = if (ins.opcode == Opcode.ADD) imm!! + 1 else imm!! - 1
+                                    val newValue = if (ins.opcode == Opcode.ADD) imm + 1 else imm - 1
                                     chunk.instructions[idx] = IRInstructions.binaryImmediate(ins.opcode, ins.type!!, ins.dest!!.registerNumber, newValue)
                                     chunk.instructions.removeAt(idx + 1)
                                     changed = true
                                 }
                                 Opcode.DEC -> {
                                     // DEC after ADD or SUB
-                                    val newValue = if (ins.opcode == Opcode.ADD) imm!! - 1 else imm!! + 1
+                                    val newValue = if (ins.opcode == Opcode.ADD) imm - 1 else imm + 1
                                     chunk.instructions[idx] = IRInstructions.binaryImmediate(ins.opcode, ins.type!!, ins.dest!!.registerNumber, newValue)
                                     chunk.instructions.removeAt(idx + 1)
                                     changed = true
@@ -565,7 +565,7 @@ jump p8_label_gen_2
                                 Opcode.ADD -> {
                                     // ADD after ADD or SUB
                                     val nextImm = nextInstr.immediate!!.integerValue!!
-                                    val newValue = if (ins.opcode == Opcode.ADD) imm!! + nextImm else imm!! - nextImm
+                                    val newValue = if (ins.opcode == Opcode.ADD) imm + nextImm else imm - nextImm
                                     chunk.instructions[idx] = IRInstructions.binaryImmediate(ins.opcode, ins.type!!, ins.dest!!.registerNumber, newValue)
                                     chunk.instructions.removeAt(idx + 1)
                                     changed = true
@@ -573,7 +573,7 @@ jump p8_label_gen_2
                                 Opcode.SUB -> {
                                     // SUB after ADD or SUB
                                     val nextImm = nextInstr.immediate!!.integerValue!!
-                                    val newValue = if (ins.opcode == Opcode.ADD) imm!! - nextImm else imm!! + nextImm
+                                    val newValue = if (ins.opcode == Opcode.ADD) imm - nextImm else imm + nextImm
                                     chunk.instructions[idx] = IRInstructions.binaryImmediate(ins.opcode, ins.type!!, ins.dest!!.registerNumber, newValue)
                                     chunk.instructions.removeAt(idx + 1)
                                     changed = true

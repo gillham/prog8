@@ -83,7 +83,7 @@ internal object LlvmToolchain {
                 return failed("Can't build '$outputFile': the link script of the llvm triple profile couldn't be written: ${x.message}")
             }
             val link = linkCommandFor(linkCommand, objectFile, outputFile, startupFiles, extraLinkArgs, linkLibraries, profile?.outputExtension.orEmpty(),
-                address, linkScript, if (withFloats) profile?.floatLinkArgs.orEmpty() else emptyList())
+                address, linkScript, if (withFloats) profile.floatLinkArgs else emptyList())
             return runTool(link, link.first(), outputFile, profile) || failed("the link command couldn't build '$outputFile' from '$objectFile'")
         } finally {
             Files.deleteIfExists(objectFile)

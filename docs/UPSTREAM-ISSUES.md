@@ -2,7 +2,7 @@
 
 Bugs found while working on the `llvm` branch that are also on `master` and have nothing to do with the llvm targets
 or quad support. Each repro was checked on a compiler built from `master` at `8bcd17674`, the virtual and cx16 targets,
-and all of them still fail on `master` at `2a57b4d2a`.
+and all of them still fail on `master` at `ebb3cf8c5`.
 "Branch" says whether `llvm` already has a fix that could be sent upstream.
 
 Keeping the list: add new items at the end with the next number, and remove an item once its repro passes on `master`.
@@ -192,13 +192,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
   `-noopt` (`master` bcc9ba5ee); a match is only found when the byte after `id` is 0. `arr[s] == id as uword` works.
   `w == id` with a uword variable `w`, `!=`, and the if-expression forms fail the same way: `getWordOperands` in
   `IfElseAsmGen` and `IfExpressionAsmGen` unwraps the cast and uses the byte variable as a word.
-- Branch: fixed.
-
-**U34. Comparing two constant-index elements of a split word array doesn't assemble**
-- Repro: `uword[2] a = [5, 3]`, `if a[0] < a[1] ...` on c64: `not defined symbol 'p8v_a'` (`master` bcc9ba5ee). It fails
-  on cx16, c128 and pet32 too. The right operand is generated as `p8v_a+2`, as if the array weren't split.
-  `AsmGen.tryGetStaticAddress` returned a single address for a constant-index element of a split array; it affects
-  `<`, `<=`, `>` and `>=` of both signed and unsigned arrays.
 - Branch: fixed.
 
 **U35. `sys.memcmp` doesn't assemble with basicsafe on c64**
@@ -696,10 +689,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
 - Branch: fixed; a long parameter or return value in a single register is a checker error asking for a register pair
   such as R0R1, also for a normal subroutine parameter.
 
-**U102. `%assert` at module level crashes the compiler**
-- Repro: `bugs/u102_assert_module_level.p8`: NullPointerException in `Node.getDefiningBlock` from `CallGraph`.
-- Branch: fixed; `CallGraph.usedBlocks` skips identifier targets that are not inside a block.
-
 **U103. The address of an element of a const typed pointer with a variable index crashes the 6502 code generator**
 - Repro: `bugs/u103_const_pointer_variable_index.p8`: `const ^^ubyte bytes = $2000`, `&bytes[i]`: "addressOf of a
   constant should have been rewritten to a simple addition expression" (`AssignmentAsmGen`).
@@ -828,18 +817,11 @@ Keeping the list: add new items at the end with the next number, and remove an i
 - Branch: fixed with an error for such a name on 6502 targets; the parameters of `math.mul32` and `math.gcd` (which
   have no accumulator shifts, so they work on `master`) are renamed for it.
 
-**U127. `p.ptr^^ = value` on a direct struct variable writes the pointer field, not what it points to**
-- Where: the direct field access from 5dcf746d9 and c9f874c55 doesn't look at `PtPointerDeref.derefLast`: the struct
-  instance cases in `AssignmentGen` and `ExpressionGen`, and `directStructInstanceFieldAddress` on 6502.
-- Repro: `bugs/u127_struct_field_deref.p8` on virtual: prints `11 44 false` instead of `55 44 true`; with `-noopt`, and
-  for a float, the compiler crashes. It worked at 32f82e9e1.
-- Branch: fixed; the direct access is for the field itself only.
-
-**U128. `swap` of struct variables in a nested scope crashes the compiler**
-- Where: `CodeDesugarer.after(Swap)` from 48a826db0: the temporary is declared in an anonymous scope, which only goes
-  well directly in a subroutine. It is called `swaptmp0`, which a program can use too, and an operand that is an element
-  of a pointer field gives a NullPointerException.
-- Repro: `bugs/u128_struct_swap_nested.p8`: `if i==1 swap(a, b)`: "there are leftover vardecls in the nested scope".
+**U128. `swap` with an element of a pointer field crashes the compiler, and its temporary can clash with a variable**
+- Where: `CodeDesugarer.after(Swap)` from 48a826db0: the temporary is called `swaptmp0`, which a program can use too,
+  and an operand that is an element of a pointer field gives a NullPointerException. The crash of a swap in a nested
+  scope was fixed by a932da220.
+- Repro: `bugs/u128_struct_swap_nested.p8`: `swap(a.next[0], b)` with `a` and `b` struct variables: NullPointerException.
 - Branch: fixed; the temporary is declared in the subroutine as `prog8_swaptmp_N`, and such an element is an error.
 
 **U129. Adding or subtracting 2 to a float through a struct pointer crashes the IR optimizer**
