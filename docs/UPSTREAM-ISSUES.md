@@ -859,9 +859,21 @@ Keeping the list: add new items at the end with the next number, and remove an i
   before, so the result is the same. The repro takes 13 s; the generated code is unchanged.
 
 **U133. The IR peephole optimizer takes quadratic time on a large chunk**
-- Where: `IRPeepholeOptimizer.peepholeOptimize` chains its passes with `||` in a `do { } while (changed)`: after the
-  first pass that changes something, all passes start again on the whole chunk, and `collapseConversions` and
-  `fuseLoadExtend` count the registers of the whole chunk each time. A subroutine without branches is one chunk.
-- Repro: `bugs/u132_u133_large_subroutine.p8`: after the U132 fix most of the remaining 13 s is here.
-- Branch: not fixed. Letting every pass handle all its matches and running each pass once per round would help, but
-  it may change the order of the optimizations and so the generated code.
+- Where: `IRPeepholeOptimizer.removeUselessArithmetic` guards its merge of an ADD or SUB immediate with the next
+  instruction, and its BITCLR, BITSET and BITTOG rewrites, with the function-wide `changed`: after the first change in
+  a chunk they are skipped for the rest of it. `peepholeOptimize` then starts all passes again on the whole chunk for
+  each merge, and `collapseConversions` and `fuseLoadExtend` count the registers of the whole chunk each time. A
+  subroutine without branches is one chunk.
+- Repro: `bugs/u132_u133_large_subroutine.p8`: after the U132 fix, 1774 rounds over a chunk of 26630 instructions, 1715
+  of them for one merge each; about 11 of the 13 s.
+- Branch: fixed; those rules look at a flag for the current instruction. The repro takes 2 s, with the same IR.
+
+**U134. The IR peephole optimizer can rewrite the wrong instruction after folding an immediate load**
+- Where: `IRPeepholeOptimizer.removeUselessArithmetic` walks the chunk backwards over a copy of its instructions. When
+  `optimizeImmediateLoad` folds a `load` two instructions back into an `addr`, `subr`, `mulr` or a similar instruction
+  and removes it, the copy no longer matches the chunk, and a rule for the instruction in between writes its result
+  over the folded one.
+- Repro: the test "an immediate load folded from two instructions back doesn't shift the rest of the pass" in
+  `codeGenIntermediate/test/TestIRPeepholeOpt.kt`: `load r2,#5`, `add r1,#1`, `addr r1,r2` adds 2 to r1 instead of 6.
+  Not seen in a compiled program yet: the constant folding in the AST usually leaves no such load.
+- Branch: fixed; the pass stops after such a removal and the next round goes on.

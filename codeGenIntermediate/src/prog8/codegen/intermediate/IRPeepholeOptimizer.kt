@@ -453,7 +453,10 @@ jump p8_label_gen_2
             else -> null
         }
 
+        var removedBefore = false
         indexedInstructions.reversed().forEach { (idx, ins) ->
+            // a removal in front of idx shifted the instructions the snapshot still has to visit
+            if(removedBefore) return@forEach
             if(idx < chunk.instructions.size-1) {
                 val nextInstr = chunk.instructions[idx+1]
                 val sameTarget = ins.dest != null && ins.dest?.register == nextInstr.dest?.register && ins.type == nextInstr.type
@@ -516,16 +519,18 @@ jump p8_label_gen_2
                 }
             }
 
+            // per instruction: a change elsewhere in the chunk must not skip the rules below
+            var changedHere = false
             when (ins.opcode) {
                 Opcode.DIV, Opcode.DIVS, Opcode.MUL, Opcode.MULS, Opcode.MOD -> {
                     val imm = ins.immediate?.integerValue
                     if (imm == 0 && ins.opcode in setOf(Opcode.MUL, Opcode.MULS) &&
                         ins.type in setOf(IRDataType.BYTE, IRDataType.WORD, IRDataType.LONG)) {
                         chunk.instructions[idx] = IRInstructions.load(ins.type!!, ins.dest!!.registerNumber, 0)
-                        changed = true
+                        changedHere = true
                     } else if (imm == 1) {
                         chunk.instructions.removeAt(idx)
-                        changed = true
+                        changedHere = true
                     }
                 }
                 Opcode.ADD, Opcode.SUB -> {
@@ -536,13 +541,13 @@ jump p8_label_gen_2
                             ins.type!!,
                             ins.dest!!.registerNumber
                         )
-                        changed = true
+                        changedHere = true
                     } else if (imm == 0) {
                         chunk.instructions.removeAt(idx)
-                        changed = true
+                        changedHere = true
                     }
 
-                    if(!changed && imm!=null && idx < chunk.instructions.size-1) {
+                    if(!changedHere && imm!=null && idx < chunk.instructions.size-1) {
                         val nextInstr = chunk.instructions[idx+1]
                         // a quad immediate has no integerValue
                         val nextImmOk = nextInstr.opcode !in setOf(Opcode.ADD, Opcode.SUB) || nextInstr.immediate?.integerValue!=null
@@ -553,14 +558,14 @@ jump p8_label_gen_2
                                     val newValue = if (ins.opcode == Opcode.ADD) imm + 1 else imm - 1
                                     chunk.instructions[idx] = IRInstructions.binaryImmediate(ins.opcode, ins.type!!, ins.dest!!.registerNumber, newValue)
                                     chunk.instructions.removeAt(idx + 1)
-                                    changed = true
+                                    changedHere = true
                                 }
                                 Opcode.DEC -> {
                                     // DEC after ADD or SUB
                                     val newValue = if (ins.opcode == Opcode.ADD) imm - 1 else imm + 1
                                     chunk.instructions[idx] = IRInstructions.binaryImmediate(ins.opcode, ins.type!!, ins.dest!!.registerNumber, newValue)
                                     chunk.instructions.removeAt(idx + 1)
-                                    changed = true
+                                    changedHere = true
                                 }
                                 Opcode.ADD -> {
                                     // ADD after ADD or SUB
@@ -568,7 +573,7 @@ jump p8_label_gen_2
                                     val newValue = if (ins.opcode == Opcode.ADD) imm + nextImm else imm - nextImm
                                     chunk.instructions[idx] = IRInstructions.binaryImmediate(ins.opcode, ins.type!!, ins.dest!!.registerNumber, newValue)
                                     chunk.instructions.removeAt(idx + 1)
-                                    changed = true
+                                    changedHere = true
                                 }
                                 Opcode.SUB -> {
                                     // SUB after ADD or SUB
@@ -576,7 +581,7 @@ jump p8_label_gen_2
                                     val newValue = if (ins.opcode == Opcode.ADD) imm - nextImm else imm + nextImm
                                     chunk.instructions[idx] = IRInstructions.binaryImmediate(ins.opcode, ins.type!!, ins.dest!!.registerNumber, newValue)
                                     chunk.instructions.removeAt(idx + 1)
-                                    changed = true
+                                    changedHere = true
                                 }
                                 else -> {}
                             }
@@ -588,23 +593,23 @@ jump p8_label_gen_2
                     when (imm) {
                         0 -> {
                             chunk.instructions[idx] = IRInstructions.load(ins.type!!, ins.dest!!.registerNumber, 0)
-                            changed = true
+                            changedHere = true
                         }
                         255 if ins.type == IRDataType.BYTE -> {
                             chunk.instructions.removeAt(idx)
-                            changed = true
+                            changedHere = true
                         }
                         65535 if ins.type == IRDataType.WORD -> {
                             chunk.instructions.removeAt(idx)
-                            changed = true
+                            changedHere = true
                         }
                         -1 if ins.type == IRDataType.LONG -> {
                             chunk.instructions.removeAt(idx)
-                            changed = true
+                            changedHere = true
                         }
                     }
                     // convert AND with all-ones-except-one-bit into BITCLR
-                    if(!changed) {
+                    if(!changedHere) {
                         val immv = imm ?: return@forEach
                         val clearedBits = when(ins.type) {
                             IRDataType.BYTE -> immv xor 0xFF
@@ -615,7 +620,7 @@ jump p8_label_gen_2
                         if(clearedBits > 0 && clearedBits and (clearedBits - 1) == 0) {
                             val bitPos = Integer.numberOfTrailingZeros(clearedBits)
                             chunk.instructions[idx] = IRInstructions.binaryImmediate(Opcode.BITCLR, ins.type!!, ins.dest!!.registerNumber, bitPos)
-                            changed = true
+                            changedHere = true
                         }
                     }
                 }
@@ -623,35 +628,37 @@ jump p8_label_gen_2
                     val imm = ins.immediate?.integerValue ?: return@forEach
                     if (imm == 0) {
                         chunk.instructions.removeAt(idx)
-                        changed = true
+                        changedHere = true
                     } else if ((imm == 255 && ins.type == IRDataType.BYTE) ||
                                (imm == 65535 && ins.type == IRDataType.WORD) ||
                                (imm == -1 && ins.type == IRDataType.LONG)) {
                         chunk.instructions[idx] = IRInstructions.load(ins.type!!, ins.dest!!.registerNumber, imm)
-                        changed = true
+                        changedHere = true
                     }
                     // convert OR with power-of-2 into BITSET
-                    if(!changed && imm > 0 && imm and (imm - 1) == 0) {
+                    if(!changedHere && imm > 0 && imm and (imm - 1) == 0) {
                         val bitPos = Integer.numberOfTrailingZeros(imm)
                         chunk.instructions[idx] = IRInstructions.binaryImmediate(Opcode.BITSET, ins.type!!, ins.dest!!.registerNumber, bitPos)
-                        changed = true
+                        changedHere = true
                     }
                 }
                 Opcode.XOR -> {
                     val imm = ins.immediate?.integerValue ?: return@forEach
                     if (imm == 0) {
                         chunk.instructions.removeAt(idx)
-                        changed = true
+                        changedHere = true
                     }
                     // convert XOR with power-of-2 into BITTOG
-                    if(!changed && imm > 0 && imm and (imm - 1) == 0) {
+                    if(!changedHere && imm > 0 && imm and (imm - 1) == 0) {
                         val bitPos = Integer.numberOfTrailingZeros(imm)
                         chunk.instructions[idx] = IRInstructions.binaryImmediate(Opcode.BITTOG, ins.type!!, ins.dest!!.registerNumber, bitPos)
-                        changed = true
+                        changedHere = true
                     }
                 }
                 else -> {}
             }
+            if(changedHere)
+                changed = true
 
             fun optimizeImmediateLoad(replacementOpcode: Opcode, isCommutative: Boolean) {
 
@@ -680,6 +687,7 @@ jump p8_label_gen_2
                             chunk.instructions[idx] = IRInstructions.binaryImmediate(replacementOpcode, ins.type!!, srcOperand!!.registerNumber, immediate1.second)
                             chunk.instructions.removeAt(immediate1.first)
                             changed = true
+                            removedBefore = true
                             return
                         }
                     }
@@ -688,6 +696,7 @@ jump p8_label_gen_2
                         chunk.instructions[idx] = IRInstructions.binaryImmediate(replacementOpcode, ins.type!!, destOperand.registerNumber, immediate2.second)
                         chunk.instructions.removeAt(immediate2.first)
                         changed = true
+                        removedBefore = true
                     }
                 }
             }

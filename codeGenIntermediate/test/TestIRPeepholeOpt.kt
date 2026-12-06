@@ -842,4 +842,16 @@ class TestIRPeepholeOpt: FunSpec({
             IRInstructions.storeMemory(Opcode.STOREM, IRDataType.POINTER, 3, IRMemory.direct("main.q"))
         )) shouldBe 0
     }
+
+    test("an immediate load folded from two instructions back doesn't shift the rest of the pass") {
+        val irProg = makeIRProgram(listOf(
+            IRInstructions.load(IRDataType.BYTE, 2, 5),
+            IRInstructions.binaryImmediate(Opcode.ADD, IRDataType.BYTE, 1, 1),
+            IRInstructions.binary(Opcode.ADDR, IRDataType.BYTE, 1, 2)
+        ))
+        IRPeepholeOptimizer(irProg, false).optimize(true, ErrorReporterForTests())
+        val instructions = irProg.chunks().single().instructions
+        instructions.map { it.opcode } shouldBe listOf(Opcode.ADD)
+        instructions[0].immediate?.integerValue shouldBe 6
+    }
 })
