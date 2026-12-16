@@ -1,6 +1,6 @@
 
-Prog8 compiler v14.0-llvm.1 by Irmen de Jong (irmen@razorvine.net)
-Prerelease version from git commit b39ccb5c in branch llvm
+Prog8 compiler v14.1-SNAPSHOT-llvm.1 by Irmen de Jong (irmen@razorvine.net)
+Prerelease version from git commit d8bd8fc6 in branch llvm
 This software is licensed under the GNU GPL 3.0, see https://www.gnu.org/licenses/gpl.html
 LLVM version by Claude Code and Andrew Gillham (gillham@roadsign.com)
 Report issues with this version at https://github.com/gillham/prog8/issues
@@ -320,7 +320,6 @@ floats  {
     FREADS24AXY  (ubyte lo @A, ubyte mid @X, ubyte hi @Y) clobbers (A,X,Y)
     FREADS32  () clobbers (A,X,Y)
     FREADSA  (byte value @A) clobbers (A,X,Y) = $bc3c
-    FREADSTR  (ubyte length @A) clobbers (A,X,Y) = $b7b5
     FREADU24AXY  (ubyte lo @A, ubyte mid @X, ubyte hi @Y) clobbers (A,X,Y) -> float @FAC1
     FREADUS32  () clobbers (A,X,Y)
     FREADUY  (ubyte value @Y) clobbers (A,X,Y) = $b3a2
@@ -369,7 +368,7 @@ floats  {
     minf  (float f1, float f2) -> float
     mod  (float value, float divisor) -> float
     normalize  (float value @FAC1) -> float @FAC1
-    parse  (str value @AY) -> float @FAC1
+    parse  (str value) -> float
     pow  (float base @FAC2, float power @FAC1) -> float @FAC1
     print  (float value @FAC1) clobbers (A,X,Y)
     rad  (float angle @FAC1) -> float @FAC1

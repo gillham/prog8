@@ -368,7 +368,7 @@ Tests are KoTest (FunSpec) based, run with JUnit5, parallel execution (50% of co
 - **SymbolTable cache**: `SymbolTable.flat` is cached; after AST modification call `symbolTable.resetCachedFlat()` (simpleAst `SymbolTable.kt`).
 - **Virtual-target bug fixes**: only touch `codeGenIntermediate`, `intermediate`, `virtualmachine` (do not touch `compilerAst`/`simpleAst`/`codeGenCpu6502`).
 - **zipping pipeline split**: AST optimizations (`codeOptimizers`) run before simplified AST; the simplified-AST optimizations (`simpleAst/code/optimize/*`) run after `SimplifiedAstMaker`. These are two distinct optimizer groups with the same goal at different AST levels.
-- **`-noopt`** disables both optimization groups; use it to isolate optimizer bugs.
+- **`-noopt`** disables both optimization groups, except that unused-code removal (`UnusedCodeRemover`) still runs; use it to isolate optimizer bugs.
 - **`-compareir` / `-vmtrace`** help debug IR/VM issues.
 - **llvm checks**: `scripts/llvm-opt-check.py` runs programs for llvm64 and the VM, optimized and `-noopt`, and compares them; `scripts/llvm-remote-check.py` runs the llvm test programs on other hosts over ssh; `scripts/llvm-bench.py` times benchmarks built with and without `-noopt`. `docs/UPSTREAM-ISSUES.md` lists bugs found on the way that are also on `master`.
 

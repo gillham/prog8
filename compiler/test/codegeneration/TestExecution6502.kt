@@ -11,6 +11,7 @@ import prog8.code.target.C128Target
 import prog8.code.target.C64Target
 import prog8.code.target.Cx16Target
 import prog8.code.target.PETTarget
+import prog8.compiler.CompilationResult
 import prog8tests.helpers.CapturingSerialIO
 import prog8tests.helpers.ErrorReporterForTests
 import prog8tests.helpers.compileText
@@ -854,6 +855,35 @@ class TestExecution6502 : FunSpec({
         machine.assertMemory(0x4006, 0)
         machine.assertMemory(0x4007, 9999 and 0xff)
         machine.assertMemory(0x4008, (9999 shr 8) and 0xff)
+    }
+
+    test("signed cos8 result multiplied as word stays signed") {
+        // regression: the 16x8 multiply fast path unwrapped every cast, so after inlining
+        // cos8() the chain "cos8_table[sa] as byte as word" unwrapped to the ubyte table
+        // element and multiply_ubyte_word computed the unsigned product (123 instead of -77).
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            %import math
+
+            main {
+                &ubyte poweroff = $f203
+                &word result = $02
+
+                sub start() {
+                    ubyte @shared sa = 100
+                    word @shared r = 100
+                    result = (math.cos8(sa) as word * r) >> 7
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        val compileResult = compileText(Cx16Target(), true, src, outputDir)
+        val machine = compileResult!!.simulate()
+        machine.assertMemory(0x02, 0xB3)     // -77 = $ffb3, low byte
+        machine.assertMemory(0x03, 0xFF)     // high byte
     }
 
     test("constant byte store via pointer plus constant offset") {
@@ -2262,4 +2292,284 @@ class TestExecution6502 : FunSpec({
             }
         }
     }
+
+    test("signed divmod and remainder (byte, word) on classic 6502 codegen") {
+        val (src, expected) = buildSignedDivmodProgram(signedDivmodByteCases, signedDivmodWordCases, emptyList())
+        val result = compileText(Cx16Target(), true, src, outputDir, newCodegen = false)!!
+        checkSignedDivmodResults(result, expected)
+    }
+
+    test("signed divmod and remainder (byte, word) on new 6502 codegen") {
+        val (src, expected) = buildSignedDivmodProgram(signedDivmodByteCases, signedDivmodWordCases, emptyList())
+        val result = compileText(Cx16Target(), true, src, outputDir, newCodegen = true)!!
+        checkSignedDivmodResults(result, expected)
+    }
+
+    test("signed long remainder (% and %=) on classic 6502 codegen") {
+        val (src, expected) = buildSignedDivmodProgram(emptyList(), emptyList(), signedDivmodLongCases)
+        val result = compileText(Cx16Target(), true, src, outputDir, newCodegen = false)!!
+        checkSignedDivmodResults(result, expected)
+    }
+
+    test("signed long remainder (% and %=) on new 6502 codegen") {
+        val (src, expected) = buildSignedDivmodProgram(emptyList(), emptyList(), signedDivmodLongCases)
+        val result = compileText(Cx16Target(), true, src, outputDir, newCodegen = true)!!
+        checkSignedDivmodResults(result, expected)
+    }
 })
+
+// signed divmod() and the signed remainder operator (%) on the 6502 targets:
+// division truncates toward zero and the remainder takes the sign of the dividend,
+// just like the virtual machine and the m68k targets do it.
+
+// all four sign combinations, plus edge cases (max/min values and -1 / min-value overflow)
+private val signedDivmodByteCases = listOf(
+    7 to 3, 7 to -3, -7 to 3, -7 to -3,
+    100 to 7, 100 to -7, -100 to 7, -100 to -7,
+    127 to 1, -128 to 3, -128 to -1, 1 to -128,
+    -5 to 2, 5 to -2, -1 to 1, 0 to -7
+)
+
+private val signedDivmodWordCases = listOf(
+    1000 to 7, 1000 to -7, -1000 to 7, -1000 to -7,
+    32767 to -3, -32768 to 3, -32768 to -1, 1 to -32768,
+    30000 to 7, -30000 to 7, 30000 to -7, -30000 to -7,
+    12345 to 100, -12345 to 100, 0 to -1, -300 to -2
+)
+
+private val signedDivmodLongCases = listOf(
+    -100000L to 7L, 100000L to -7L, -100000L to -7L, 100000L to 7L,
+    -7L to 3L, 7L to -3L, -1L to 5L, 5L to -1L, 0L to -4L,
+    2000000000L to 1000000007L, -2000000000L to 1000000007L,
+    Int.MIN_VALUE.toLong() to 7L, 7L to Int.MIN_VALUE.toLong(), Int.MIN_VALUE.toLong() to Int.MIN_VALUE.toLong(),
+    Int.MAX_VALUE.toLong() to -3L, -123456789L to 1000L
+)
+
+private data class SignedDivmodExpectation(val address: Int, val value: Int, val isWord: Boolean)
+
+private fun checkSignedDivmodResults(result: CompilationResult, expected: List<SignedDivmodExpectation>) {
+    val machine = result.simulate(maxCycles = 5_000_000)
+    expected.forEach {
+        machine.assertMemory(it.address, it.value and 0xff)
+        if (it.isWord)
+            machine.assertMemory(it.address + 1, (it.value shr 8) and 0xff)
+    }
+}
+
+private fun signedByteQuotient(a: Int, b: Int) = (a.toByte() / b.toByte()).toByte().toInt()
+private fun signedByteRemainder(a: Int, b: Int) = (a.toByte() % b.toByte()).toByte().toInt()
+private fun signedWordQuotient(a: Int, b: Int) = (a.toShort() / b.toShort()).toShort().toInt()
+private fun signedWordRemainder(a: Int, b: Int) = (a.toShort() % b.toShort()).toShort().toInt()
+
+/**
+ * Builds a Prog8 test program. Each result is computed by the program into a variable and then
+ * stored into a memory-mapped byte or word, so the simulator checks the computed values.
+ * The expected values come from the reference functions above, not from the program itself.
+ */
+private fun longHex(v: Long) = "\$" + (v and 0xffffffffL).toString(16).padStart(8, '0')
+
+private fun buildSignedDivmodProgram(
+    byteCases: List<Pair<Int, Int>>,
+    wordCases: List<Pair<Int, Int>>,
+    longCases: List<Pair<Long, Long>>
+): Pair<String, List<SignedDivmodExpectation>> {
+    val decls = StringBuilder()
+    val vars = StringBuilder()
+    val body = StringBuilder()
+    val expected = mutableListOf<SignedDivmodExpectation>()
+    var addr = 0xc000
+    var slotNr = 0
+
+    fun line(s: String) = body.appendLine("        $s")
+    fun storeByte(expr: String, value: Int) {
+        val name = "m${slotNr++}"
+        decls.appendLine("    &byte $name = \$${addr.toString(16)}")
+        expected += SignedDivmodExpectation(addr, value, false)
+        addr++
+        line("$name = $expr")
+    }
+    fun storeWord(expr: String, value: Int, type: String = "word") {
+        val name = "w${slotNr++}"
+        decls.appendLine("    &$type $name = \$${addr.toString(16)}")
+        expected += SignedDivmodExpectation(addr, value, true)
+        addr += 2
+        line("$name = $expr")
+    }
+
+    byteCases.forEachIndexed { i, (a, b) ->
+        val av = "a$i"
+        val bv = "b$i"
+        vars.appendLine("        byte @shared $av = 0")
+        vars.appendLine("        byte @shared $bv = 0")
+        line("$av = ${a.toByte().toInt()}")
+        line("$bv = ${b.toByte().toInt()}")
+
+        line("q, r = divmod($av, $bv)")
+        storeByte("q", signedByteQuotient(a, b))
+        storeByte("r", signedByteRemainder(a, b))
+        line("q, r = divmod($av, CB)")
+        storeByte("q", signedByteQuotient(a, 3))
+        storeByte("r", signedByteRemainder(a, 3))
+
+        line("q = $av / $bv")
+        storeByte("q", signedByteQuotient(a, b))
+        line("r = $av % $bv")
+        storeByte("r", signedByteRemainder(a, b))
+        line("q = $av / CB")
+        storeByte("q", signedByteQuotient(a, 3))
+        line("r = $av % CB")
+        storeByte("r", signedByteRemainder(a, 3))
+
+        line("q = $av")
+        line("q /= $bv")
+        storeByte("q", signedByteQuotient(a, b))
+        line("r = $av")
+        line("r %= $bv")
+        storeByte("r", signedByteRemainder(a, b))
+        line("q = $av")
+        line("q /= CB")
+        storeByte("q", signedByteQuotient(a, 3))
+        line("r = $av")
+        line("r %= CB")
+        storeByte("r", signedByteRemainder(a, 3))
+
+        if (b != -1) {
+            // a non-trivial divisor expression takes a different code path than a plain variable
+            line("r = $av")
+            line("r %= $bv + 1")
+            storeByte("r", signedByteRemainder(a, b + 1))
+        }
+    }
+
+    wordCases.forEachIndexed { i, (a, b) ->
+        val av = "wa$i"
+        val bv = "wb$i"
+        vars.appendLine("        word @shared $av = 0")
+        vars.appendLine("        word @shared $bv = 0")
+        line("$av = ${a.toShort().toInt()}")
+        line("$bv = ${b.toShort().toInt()}")
+
+        line("wq, wr = divmod($av, $bv)")
+        storeWord("wq", signedWordQuotient(a, b))
+        storeWord("wr", signedWordRemainder(a, b))
+        line("wq, wr = divmod($av, CW)")
+        storeWord("wq", signedWordQuotient(a, 3))
+        storeWord("wr", signedWordRemainder(a, 3))
+
+        line("wq = $av / $bv")
+        storeWord("wq", signedWordQuotient(a, b))
+        line("wr = $av % $bv")
+        storeWord("wr", signedWordRemainder(a, b))
+        line("wq = $av / CWN")
+        storeWord("wq", signedWordQuotient(a, -3))
+        line("wr = $av % CWN")
+        storeWord("wr", signedWordRemainder(a, -3))
+
+        line("wq = $av")
+        line("wq /= $bv")
+        storeWord("wq", signedWordQuotient(a, b))
+        line("wr = $av")
+        line("wr %= $bv")
+        storeWord("wr", signedWordRemainder(a, b))
+        line("wq = $av")
+        line("wq /= CW")
+        storeWord("wq", signedWordQuotient(a, 3))
+        line("wr = $av")
+        line("wr %= CW")
+        storeWord("wr", signedWordRemainder(a, 3))
+
+        if (b != -1) {
+            line("wr = $av")
+            line("wr %= $bv + 1")
+            storeWord("wr", signedWordRemainder(a, b + 1))
+        }
+        if (b in -127..127) {
+            // byte-sized divisor on a word variable
+            val b8 = "wb8_$i"
+            vars.appendLine("        byte @shared $b8 = 0")
+            line("$b8 = ${b.toByte().toInt()}")
+            line("wq = $av")
+            line("wq /= $b8")
+            storeWord("wq", signedWordQuotient(a, b))
+            line("wr = $av")
+            line("wr %= $b8")
+            storeWord("wr", signedWordRemainder(a, b))
+        }
+    }
+
+    vars.appendLine("        long @shared lr = 0")
+    fun storeLongRemainder(r: Long) {
+        storeWord("lsw(lr)", (r and 0xffff).toInt(), "uword")
+        storeWord("msw(lr)", ((r shr 16) and 0xffff).toInt(), "uword")
+    }
+    longCases.forEachIndexed { i, (a, b) ->
+        val av = "la$i"
+        val bv = "lb$i"
+        vars.appendLine("        long @shared $av = 0")
+        vars.appendLine("        long @shared $bv = 0")
+        line("$av = ${longHex(a)}")
+        line("$bv = ${longHex(b)}")
+
+        line("lr = $av % $bv")
+        storeLongRemainder(a % b)
+        line("lr = $av")
+        line("lr %= $bv")
+        storeLongRemainder(a % b)
+
+        if (b != Int.MIN_VALUE.toLong()) {
+            line("lr = $av % $b")
+            storeLongRemainder(a % b)
+            line("lr = $av")
+            line("lr %= $b")
+            storeLongRemainder(a % b)
+        }
+    }
+
+    // negative compile-time divisors and runtime negative values
+    vars.appendLine("        byte @shared abn = 0")
+    vars.appendLine("        word @shared wbn = 0")
+    line("abn = 7")
+    line("q = abn / CBN")
+    storeByte("q", signedByteQuotient(7, -3))
+    line("r = abn % CBN")
+    storeByte("r", signedByteRemainder(7, -3))
+    line("abn = -7")
+    line("q, r = divmod(abn, CBN)")
+    storeByte("q", signedByteQuotient(-7, -3))
+    storeByte("r", signedByteRemainder(-7, -3))
+    line("wbn = -1000")
+    line("wq = wbn / CWN")
+    storeWord("wq", signedWordQuotient(-1000, -3))
+    line("wr = wbn % CWN")
+    storeWord("wr", signedWordRemainder(-1000, -3))
+    line("wbn = 1000")
+    line("wq, wr = divmod(wbn, CWN)")
+    storeWord("wq", signedWordQuotient(1000, -3))
+    storeWord("wr", signedWordRemainder(1000, -3))
+
+    val src = $$"""
+        %option no_sysinit
+        %launcher none
+        %address $1000
+
+        main {
+            const byte CB = 3
+            const byte CBN = -3
+            const word CW = 3
+            const word CWN = -3
+
+        $$decls    &ubyte poweroff = $f203
+
+            sub start() {
+                byte q
+                byte r
+                word wq
+                word wr
+        $$vars
+        $$body        poweroff = 1
+            }
+        }
+    """.trimIndent()
+
+    return src to expected
+}

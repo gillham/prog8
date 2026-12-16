@@ -35,8 +35,8 @@ Library support
 
 Example support
     The format is handled correctly, but only by example code that you copy or
-    adapt. There is no library module for it. Example: reading IZX images
-    (``examples/amiga/izxreader.p8``).
+    adapt. There is no library module for it. Example: loading raw Amiga
+    BOB/sprite data blobs.
 
 Host-side support
     A script in the repository converts to or from the format on the
@@ -74,7 +74,7 @@ Overview
 Format                 X16  C64/C128/PET  Amiga    qemu68k  virtual
 =====================  ===  ============  =======  =======  =======
 BMX                    R/W
-IZX                                       R (ex.)
+IZX                                       R
 IFF                                       R (ex.)
 Amiga BOB/sprite data                     R (ex.)
 WAV                    R    R             R        R        R
@@ -143,15 +143,92 @@ Tool and example: ``scripts/bmx.py`` converts images to BMX and back
 
 IZX (Amiga only)
 """"""""""""""""
-**Support:** example, read only. **Specification:** this section. Files
-normally use the ``.izx`` extension, but the four magic bytes are still
-``IZX0``.
+**Support:** library, read only (AmigaOS loader plus bare-metal decoder
+routines). **Specification:** this section. Files normally use the ``.izx``
+extension, but the four magic bytes are still ``IZX0``.
 
 IZX is a planar image format for Amiga OCS/ECS/AGA hardware. It stores an
 optional hardware palette and one ZX0-compressed stream per bitplane, so the
 decoded data can be copied directly into ``BitMap`` planes with no conversion.
-There is no library module for it yet; ``examples/amiga/izxreader.p8`` is the
-reference reader.
+The ``izx`` module on ``amiga500`` and ``amiga1200`` (shared implementation
+``shared_amiga_izx.p8``) provides both the in-memory decoder and file helpers.
+The low-level routines make no OS calls, allocate no memory and keep no hidden
+buffers: the caller supplies the image data and all destination buffers. They
+can therefore also be used on bare metal after ``custom.grab_system()``; the
+module imports ``dos``, ``exec``, ``graphics`` and ``custom`` only for the
+helpers, which are dropped when unused.
+
+The low-level public API is:
+
+* ``const HEADER_SIZE`` and ``enum Options { AGA=1, EHB=2, HAM=4 }``.
+* ``struct Header`` with fields ``width``, ``height``, ``origin_x``,
+  ``origin_y``, ``num_planes``, ``options``, ``num_colors``, ``palette_size``,
+  ``payload_size``, ``long[9] plane_sizes`` and ``has_mask``.
+* ``struct Target`` with ``pointer[8] planes``, ``pointer mask_plane`` and
+  ``pointer palette``.
+* ``parse_header(^^ubyte data, ^^Header header) -> bool`` validates the
+  header without decoding image data.
+* ``decode(^^ubyte data, ^^Header header, ^^Target target) -> bool`` decodes
+  the payload. The destination bitmaps are assumed to have the same dimensions
+  and stride as the IZX image, so there is no temp plane and no clipping:
+  colour planes are decoded straight into ``target.planes[i]``. The palette is
+  copied into ``target.palette`` when that pointer is nonzero (raw bytes: ECS
+  big-endian ``$0RGB`` words, AGA big-endian ``0x00RRGGBB`` longs); a zero
+  pointer skips the palette. The optional mask stream is decoded into
+  ``target.mask_plane`` when nonzero; a zero pointer skips it.
+  ``compression.unZX0`` has no bounds check; ``decode`` relies on the
+  structural header checks instead, such as the per-stream sizes summing to
+  ``payload_size``. All routines return a boolean success flag.
+* ``decode_planes(pointer payload, ^^Header header, ^^Target target) -> bool``
+  decodes from the first compressed plane stream without touching the palette,
+  for callers that split palette and plane handling themselves.
+
+The module also provides the AmigaOS file and palette helpers. File loading can
+be staged like ``bmx`` so the palette is available before plane decoding:
+``open(str filename, ^^Header header) -> bool`` parses the header and leaves
+the file open at the palette; ``read_palette(^^Header header,
+pointer palette) -> bool`` reads the raw palette bytes sequentially without
+closing the file; ``continue_load(^^Header header, ^^Target target) -> bool``
+then reads and decodes the compressed plane streams one at a time (using a
+scratch buffer sized to the largest stream) and closes the file; ``close()``
+closes an open file after an aborted load. The module keeps a single open file
+handle, so only one staged load can be active at a time. No seek or reopen is
+needed. ``read_header(str filename, ^^Header header) -> bool`` reads just the
+header and closes the file, and ``load(str filename, ^^Target target) -> bool``
+remains as a one-shot load-parse-decode convenience routine.
+
+The API is split into separate subroutines because the format and use cases are
+staged. The palette is stored before the compressed streams, so the caller can
+read and apply it with ``load_palette`` or ``load_palette_bare`` before
+``continue_load`` touches the planes. Each step consumes bytes sequentially from
+one open file handle, without seeking or reopening. Separating
+``continue_load`` also allows decoding one compressed plane stream at a time
+with a scratch buffer sized to the largest stream instead of buffering the whole
+payload, while callers that only need metadata or the palette can stop after
+``read_header`` or ``read_palette``. Palette application is kept separate
+because a ViewPort and bare-metal COLORxx registers need different code.
+
+``load_palette(^^graphics.ViewPort vp, ^^Header header, pointer palette)``
+applies an already-read palette with ``LoadRGB4`` on ECS or
+``graphics.load_palette`` on AGA and clamps the base colours for EHB/HAM.
+For bare-metal use ``load_palette_bare(^^Header header, pointer palette)``
+writes the COLORxx registers directly through ``custom.set_aga_color`` on AGA
+or ``custom.load_colors_ocs`` on ECS/OCS. The library never opens screens or
+windows. See :ref:`amigaos-libraries` for the detailed description.
+
+IZX is meant as a build/release artifact, not an interchange format. It is produced
+off-system by ``scripts/amiga-export-izx.py``, which accepts any image format
+Pillow can read (PNG, BMP, ...), plus IFF ILBM/PBM decoded natively, then
+quantizes and dithers it and compresses every bitplane with the external
+``salvador`` ZX0 compressor. The target program only decodes the result with
+the ``izx`` library (on top of the ``compression`` decoder), so the expensive
+work stays on the build machine and the runtime carries nothing but the
+decompressor. There is no on-system encoder; IZX files are not meant to be
+edited or re-saved on the Amiga.
+
+IZX currently has no chunky or packed-pixel variant for RTG screens or software
+renderers; it stores planar images only. The Amiga chipset displays planar
+bitmaps, so the decoded planes go straight into chip RAM.
 
 The header is 60 bytes, big endian:
 
@@ -165,7 +242,7 @@ Offset  Type      Meaning
 0x0A    sword     origin Y (hotspot, usually 0)
 0x0C    uword     number of colour bitplanes, 1 to 8
 0x0E    uword     options bit field (see below)
-0x10    uword     palette entries (2^planes, or 0 = external)
+0x10    uword     palette entries (2^planes, 32 for EHB, 16/64 for HAM, or 0 = external)
 0x12    uword     palette size in bytes (0 if omitted)
 0x14    ulong     total compressed payload size
 0x18    ulong[9]  compressed size per plane; index 8 = mask
@@ -208,6 +285,12 @@ boundary, so the stride is ``ceil(width / 16) * 2`` bytes and the plane size is
 ``stride * height``. The streams are raw (headerless) ZX0 as produced by
 ``salvador`` (see the ZX0 section below).
 
+One stream per plane is deliberate. When the destination stride matches the
+image stride, a plane decompresses straight into its ``BitMap`` plane, with no
+row de-interleaving and no copy through a temp buffer. The per-plane sizes in
+the header also let a loader seek, skip, or stream individual planes, and decode
+one plane at a time with only one plane of working memory.
+
 If ``plane_sizes[8]`` is nonzero, a cookie-cut mask stream follows the colour
 planes. It uses the same row layout, one bit per pixel, with a set bit meaning
 "pixel visible". It is not image data: use it as a blitter mask, or skip it.
@@ -226,9 +309,11 @@ natively), and ``--ham`` encodes HAM6 via the external ``abc2`` tool
 (forced for more than 5 planes),
 ``--max-colors``, ``--dither none|fs|ordered4|ordered8``, ``--no-palette``,
 ``--origin X Y``, ``--mask-from-alpha``, ``--info`` and ``--display``. It needs
-the ``salvador`` executable for ZX0 compression. ``examples/amiga/izxreader.p8``
-loads a file into a 320x256 screen, clipping anything larger and skipping the
-mask.
+the ``salvador`` executable for ZX0 compression. ``examples/amiga/izxviewer.p8``
+uses the ``izx`` library: it opens a screen or window matching the image
+dimensions, loads the file through the library, and skips the optional mask in
+the demo. The decoder assumes destination bitmaps match the image size and
+stride, with no clipping and no temp plane.
 
 IFF (Amiga only)
 """"""""""""""""

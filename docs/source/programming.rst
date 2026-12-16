@@ -594,6 +594,8 @@ Directives
       to perform a system reset. (A ``system_reset`` subroutine is available in the syslib to help you do this)
     - style ``floatsafe`` -- like the previous one but also reserves the addresses that
       are required to perform floating point operations (from the BASIC Kernal). No clean exit is possible.
+      ``floats.parse()`` uses the zero page variables that the compiler allocates for it, like any other routine,
+      and the floating point work area as usual. It does not use BASIC's string heap.
     - style ``basicsafe`` -- the most restricted mode; only use the handful 'free' addresses in the ZP, and don't
       touch change anything else. This allows full use of BASIC and Kernal ROM routines including default IRQs
       during normal system operation.
@@ -1289,6 +1291,8 @@ arithmetic: ``+``  ``-``  ``*``  ``/``  ``%``
     ``%`` is the remainder operator: ``25 % 7`` is 4.  Be careful: without a space after the %, it will be parsed as a binary number.
     So ``25 %10`` will be parsed as the number 25 followed by the binary number 2, which is a syntax error.
     Remainder is only supported on integer operands (not floats).
+    For signed operands the division truncates the quotient toward zero, and the remainder takes the sign of the dividend:
+    ``-7 % 3`` is -1 and ``7 % -3`` is 1. The same applies on all targets, including the 6502 targets for ``byte``, ``word`` and ``long``.
 
 bitwise arithmetic: ``&``  ``|``  ``^``  ``~``  ``<<``  ``>>``
     ``&`` is bitwise and, ``|`` is bitwise or, ``^`` is bitwise xor, ``~`` is bitwise invert (this one is an unary operator)

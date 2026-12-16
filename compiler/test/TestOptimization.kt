@@ -130,6 +130,66 @@ main {
         }
     }
 
+    test("inline sub with containment-check and range-check bodies on m68k") {
+        // substituteParameters must handle ContainmentCheck and RangeExpression nodes;
+        // an array-indexed argument exercises parent re-linking in the substituted tree.
+        val src="""
+main {
+    ubyte[5] arr = [3, 50, 1, 7, 5]
+    bool result
+    inline sub isvowel(ubyte c) -> bool {
+        return c in ['a', 'e', 'i', 'o', 'u']
+    }
+    inline sub inrange(ubyte c) -> bool {
+        return c in 10 to 100
+    }
+    sub start() {
+        result = isvowel(arr[1]) or inrange(arr[2])
+    }
+}"""
+        val errors = ErrorReporterForTests()
+        val result = compileText(Amiga500Target(), true, src, outputDir, errors, writeAssembly = false)!!
+        errors.errors shouldBe emptyList()
+        val assign = result.compilerAst.entrypoint.statements.filterIsInstance<Assignment>().first()
+        val orExpr = assign.value as BinaryExpression
+        withClue("calls to inline subs should have been inlined") {
+            (orExpr.left !is FunctionCallExpression) shouldBe true
+            (orExpr.right !is FunctionCallExpression) shouldBe true
+        }
+    }
+
+    test("inline sub with or-chain of function calls from another block is fully scoped") {
+        val src="""
+main {
+    bool result
+    sub start() {
+        result = helper.isletter(65)
+    }
+}
+helper {
+    sub islower(ubyte c) -> bool {
+        return c >= 'a' and c <= 'z'
+    }
+    sub isupper(ubyte c) -> bool {
+        return c >= 'A' and c <= 'Z'
+    }
+    inline sub isletter(ubyte c) -> bool {
+        return islower(c) or isupper(c)
+    }
+}"""
+        val errors = ErrorReporterForTests()
+        val result = compileText(Amiga500Target(), true, src, outputDir, errors, writeAssembly = false)!!
+        errors.errors shouldBe emptyList()
+        val assign = result.compilerAst.entrypoint.statements.filterIsInstance<Assignment>().first()
+        val orExpr = assign.value as BinaryExpression
+        withClue("call to inline sub should have been inlined with fully scoped targets") {
+            val left = orExpr.left as FunctionCallExpression
+            val right = orExpr.right as FunctionCallExpression
+            left.target.nameInSource shouldBe listOf("helper", "islower")
+            right.target.nameInSource shouldBe listOf("helper", "isupper")
+        }
+    }
+
     test("do not inline void multi-parameter call with effectful args on m68k") {
         // A call argument may return something different on each evaluation,
         // so duplicating it into the body would change semantics.

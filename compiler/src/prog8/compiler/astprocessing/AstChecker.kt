@@ -757,7 +757,8 @@ internal class AstChecker(private val program: Program,
         if(options.compTarget.cpu.is68k && !subroutine.definingBlock.isInLibrary && asmBody.isNotEmpty() && asmBody.all { it is InlineAssembly }) {
             val body = asmBody.joinToString("\n") { (it as InlineAssembly).assembly }
             val returns = subroutine.asmReturnvaluesRegisters.mapNotNull { it.registerOrPair?.name?.lowercase() }.toSet()
-            val unsaved = M68kSaveRules.unsavedWrites(body, returns)
+            val isAmiga = options.compTarget.name == Amiga500Target.NAME || options.compTarget.name == Amiga1200Target.NAME
+            val unsaved = M68kSaveRules.unsavedWrites(body, returns, isAmiga)
             if(unsaved.isNotEmpty())
                 errors.warn("'${subroutine.name}' changes ${unsaved.map { it.uppercase() }.sorted().joinToString(", ")} without saving it: " +
                     "m68k subroutines must save and restore every D2-D7, A2-A5 and FP2-FP7 register they change (an OS call through A6 also changes D6)",
@@ -1548,6 +1549,19 @@ internal class AstChecker(private val program: Program,
                 }
                 else
                     errors.err("dirty variable can't have initialization value", decl.position)
+            }
+        }
+
+        if (decl.isArray && options.compTarget.cpu.is68k && !options.ignoreFootguns
+            && (decl.origin == VarDeclOrigin.USERCODE || decl.origin == VarDeclOrigin.SUBROUTINEPARAM)) {
+            val struct = decl.datatype.subType as? StructDecl
+            if (decl.datatype.sub == BaseDataType.STRUCT_INSTANCE && struct != null && !struct.isUnion) {
+                val elementSize = struct.memsize(options.compTarget)
+                val elementCount = decl.arraysize?.constIndex() ?: (decl.value as? ArrayLiteral)?.value?.size ?: 0
+                if (elementSize % 2 != 0 && elementCount > 1 && structHasMultiByteFields(struct)) {
+                    errors.warn("\uD83D\uDCA3 footgun: array '${decl.name}' uses odd-sized struct '${struct.name}' ($elementSize bytes) " +
+                        "with multi-byte fields as element type; every other element is misaligned on m68k", decl.position)
+                }
             }
         }
 
@@ -3010,6 +3024,19 @@ internal class AstChecker(private val program: Program,
         }
     }
 
+    private fun structFieldElementSize(field: StructField): Int {
+        val numElements = if (field.isArray) 1 else null
+        return program.target.memorySize(field.type, numElements)
+    }
+
+    private fun structFieldTotalSize(field: StructField): Int {
+        val numElements = if (field.isArray) field.constSize() ?: 1 else null
+        return program.target.memorySize(field.type, numElements)
+    }
+
+    private fun structHasMultiByteFields(struct: StructDecl): Boolean =
+        struct.fields.any { structFieldElementSize(it) > 1 }
+
     override fun visit(struct: StructDecl) {
         val uniqueFields = struct.fields.mapTo(mutableSetOf()) { it.name }
         if(uniqueFields.size!=struct.fields.size)
@@ -3056,6 +3083,17 @@ internal class AstChecker(private val program: Program,
                     errors.err("array length must be known at compile-time", field.arraySize?.position ?: struct.position)
                 else if(size<=0)
                     errors.err("array length must be positive", field.arraySize?.position ?: struct.position)
+            }
+        }
+
+        if (!struct.isUnion && options.compTarget.cpu.is68k && !options.ignoreFootguns) {
+            var offset = 0
+            for (field in struct.fields) {
+                if (offset % 2 != 0 && structFieldElementSize(field) > 1) {
+                    errors.warn("\uD83D\uDCA3 footgun: struct '${struct.name}' has multi-byte field '${field.name}' at odd offset $offset; " +
+                        "m68k structs are packed so it is misaligned (reorder fields or insert a ubyte filler)", struct.position)
+                }
+                offset += structFieldTotalSize(field)
             }
         }
     }
@@ -3308,7 +3346,7 @@ internal class AstChecker(private val program: Program,
                     if(cast==null || !cast.isValid)
                         -9999999
                     else
-                        cast.valueOrZero().number
+                        cast.valueOrZero().number.toInt()
                 }
                 is StaticStructInitializer -> it.structname.hashCode() and 0xffff
                 is MemorySlabRef -> it.slabName.hashCode() and 0xffff
@@ -3318,16 +3356,16 @@ internal class AstChecker(private val program: Program,
         val correct: Boolean
         when {
             targetDt.isUnsignedByteArray -> {
-                correct = array.all { it in 0..255 }
+                correct = array.all { it >= 0 && it <= 255 }
             }
             targetDt.isSignedByteArray -> {
-                correct = array.all { it in -128..127 }
+                correct = array.all { it >= -128 && it <= 127 }
             }
             targetDt.isUnsignedWordArray || targetDt.isSplitUnsignedWordArray -> {
-                correct = array.all { (it in 0..65535) }
+                correct = array.all { it >= 0 && it <= 65535 }
             }
             targetDt.isSignedWordArray || targetDt.isSplitSignedWordArray -> {
-                correct = array.all { it in -32768..32767 }
+                correct = array.all { it >= -32768 && it <= 32767 }
             }
             targetDt.isBoolArray -> {
                 correct = array.all { it==0 || it==1 }

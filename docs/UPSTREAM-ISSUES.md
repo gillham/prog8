@@ -2,7 +2,7 @@
 
 Bugs found while working on the `llvm` branch that are also on `master` and have nothing to do with the llvm targets
 or quad support. Each repro was checked on a compiler built from `master` at `8bcd17674`, the virtual and cx16 targets,
-and all of them still fail on `master` at `ebb3cf8c5`.
+and all of them still fail on `master` at `660915201`.
 "Branch" says whether `llvm` already has a fix that could be sent upstream.
 
 Keeping the list: add new items at the end with the next number, and remove an item once its repro passes on `master`.
@@ -554,6 +554,9 @@ Keeping the list: add new items at the end with the next number, and remove an i
 - Repro: `struct Map { uword rows  ubyte[4] flags }`, `^^Map m = &storage` and `^^ubyte p = &m.flags[2]`: "internal
   error" on virtual, cx16 and qemu68k, also with `-noopt`. Reading and writing `m.flags[i]` and taking `&m.flags` work.
 - Branch: fixed; it becomes the address of the array field plus the index times the element size.
+- On `master` at 660915201 (85d309f33) the constant index and a word index work; with a `ubyte` variable index into
+  a byte array field, `&m.flags[two]`, the compiler stops with "register r5 given multiple types! BYTE and POINTER"
+  on virtual (`bugs/u79_address_of_array_field_byte_index.p8`), and the branch's 6502 simulator test of it reads 0.
 
 **U80. `sys.memcopy` on qemu68k copies one byte too few between differently aligned addresses**
 - Where: `compiler/res/prog8lib/qemu68k/syslib.p8`, `memcopy`: the byte loop for a source and a target at different
@@ -620,6 +623,8 @@ Keeping the list: add new items at the end with the next number, and remove an i
 - Repro: `sub comparing(float a, float b)` with 6 references to each parameter and `if a > b a else b`: wrong
   comparisons and 1.5 instead of 2.5 on qemu68k when optimized; with `-noopt` the numbers happen not to meet.
 - Branch: fixed; the numbers for promoted vregs start after the float registers too.
+- On `master` at 660915201 the repro prints the right values, as the register numbers no longer meet; the code that
+  gives the numbers is unchanged.
 
 **U88. The IR peephole optimizer puts the result of a register add with an immediate in the wrong register**
 - Where: `codeGenIntermediate/IRPeepholeOptimizer.kt`, `optimizeImmediateLoad`, commutative case: `load rB,#imm` /
@@ -653,10 +658,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
 **U93. A `defer` inside a `defer` is accepted and never runs**
 - Repro: `bugs/u93_defer_inside_defer.p8` prints `body outer` on virtual (and llvm64); it should print
   `body outer inner`, or be a compile error.
-
-**U94. `private` is not checked for an indexed read or a variable of a private subroutine**
-- Repro: `bugs/u94_private_indexed_read.p8`: `other.table[1]` and `other.hidden.inner` compile, while `&other.table`,
-  `other.table[2] = 5` and `other.hidden()` are refused as the docs say.
 
 **U95. An array of `^^ubyte` can't be given string literals when pointers are wider than 2 bytes**
 - Repro: `bugs/u95_pointer_array_of_strings.p8`: `^^ubyte[3] names = ["one", "two", "three"]` on virtual: "value has
@@ -889,10 +890,11 @@ Keeping the list: add new items at the end with the next number, and remove an i
 **U136. The C64 `floatsafe` zero page list has cells that the BASIC ROM's float routines use**
 - Where: `C64Zeropage.kt`: `FLOATSAFE` is `KERNALSAFE` minus the float accumulators, and keeps `$07` (INT, for
   `floor`, `ceil`, `round`), `$0d` (GIVAYF writes the type flag: every integer that becomes a float), `$14-$15`
-  (GETADR), `$47` (FOUT), `$4e-$52` (the third temporary float: `sqrt`, `pow`) and `$73-$8a` (CHRGET, code that VAL
-  runs for `floats.parse`). The ROM bytes at `$b393` (`stx $0d`), `$bce4`, `$b808` and `$be9d` show the stores.
-- Repro: a program with many `ubyte @zp` variables that calls the float library sees some of them change; with
-  `floats.parse` the variables in `$73-$8a` overwrite CHRGET and the program hangs (seen in VICE by p8p8).
+  (GETADR), `$47` (FOUT) and `$4e-$52` (the third temporary float: `sqrt`, `pow`). The ROM bytes at `$b393`
+  (`stx $0d`), `$bce4`, `$b808` and `$be9d` show the stores. (`$73-$8a`, CHRGET, is out of the list on `master` since
+  d8f88198d.)
+- Repro: a program with many `ubyte @zp` variables that calls the float library sees some of them change (seen in
+  VICE by p8p8).
 - Branch: fixed; those cells are out of the list.
 
 **U137. The `full` and `kernalsafe` zero page lists give out cells the KERNAL's interrupt handler uses (PET, C64, C128)**

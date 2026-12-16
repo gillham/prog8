@@ -545,6 +545,8 @@ Hand-maintained modules (not generated from the NDK)
 
 - ``custom``, ``blitter``, ``copper``, ``playfield``, ``gfxtext``, ``sound``,
   ``ptplayer``, ``easygfx``, ``hwinfo`` - the bare-metal hardware modules.
+- ``izx`` - the IZX image loader (low-level planar decoder plus file and
+  palette helpers); see :ref:`amigaos-izx`.
 - ``audio``, ``timer``, ``trackdisk`` - thin ``audio.device`` / ``timer.device`` /
   ``trackdisk.device`` wrappers.
 - ``diskfont`` - trimmed to pre-3.0 content (up to Kickstart 2.0): the outline
@@ -643,6 +645,84 @@ call. TOD alarm interrupts use the same mechanism: ``tod_alarm_set`` and
 ``CIAICRF_ALRM`` bit (bit 2) of the value returned by ``read_ciaa_icr``
 or ``read_ciab_icr``. See ``examples/amiga/tod-alarm-demo.p8``.
 
+.. _amigaos-izx:
+
+IZX images
+----------
+
+.. index:: pair: Libraries; izx
+
+The ``izx`` module reads IZX planar images. The binary format is documented in
+:ref:`fileformats`. It provides low-level in-memory decoding routines and
+AmigaOS file and palette helpers. The low-level routines make no OS calls, keep
+no hidden buffers and use no allocator; the caller supplies the image data and
+all destination buffers. They can also be used on bare metal after
+``custom.grab_system()``, since the module imports ``dos``, ``exec``,
+``graphics`` and ``custom`` only for the helpers, which ``ignore_unused`` drops
+when not referenced. The library never opens screens or windows.
+
+Low-level API (``izx``):
+
+* ``const HEADER_SIZE`` and ``enum Options { AGA=1, EHB=2, HAM=4 }``.
+* ``struct Header`` with ``width``, ``height``, ``origin_x``, ``origin_y``,
+  ``num_planes``, ``options``, ``num_colors``, ``palette_size``,
+  ``payload_size``, ``long[9] plane_sizes`` and ``has_mask``.
+* ``struct Target`` with ``pointer[8] planes``, ``pointer mask_plane`` and
+  ``pointer palette``.
+* ``parse_header(^^ubyte data, ^^Header header) -> bool`` validates the header.
+* ``decode(^^ubyte data, ^^Header header, ^^Target target) -> bool`` decodes
+  the colour planes straight into ``target.planes[i]``. The destination
+  bitmaps are assumed to have the same dimensions and stride as the image, so
+  there is no temp plane and no clipping. The palette is copied raw into
+  ``target.palette`` when nonzero (ECS big-endian ``$0RGB`` words, AGA
+  big-endian ``0x00RRGGBB`` longs); zero skips it. The optional mask stream is
+  decoded into ``target.mask_plane`` when nonzero; zero skips it.
+  ``compression.unZX0`` has no bounds check, so ``decode`` relies on the
+  structural header checks, such as the per-stream sizes summing to
+  ``payload_size``.
+* ``decode_planes(pointer payload, ^^Header header, ^^Target target) -> bool``
+  decodes from the first compressed plane stream without touching the palette.
+  All routines return a boolean success flag.
+
+AmigaOS helper API (``izx``):
+
+* Staged loading (like ``bmx``), letting the palette be applied before plane
+  decoding continues:
+  ``open(str filename, ^^Header header) -> bool`` parses the header and leaves
+  the file open at the palette; ``read_palette(^^Header header,
+  pointer palette) -> bool`` reads the raw palette bytes sequentially and
+  leaves the file open; ``continue_load(^^Header header, ^^Target target) ->
+  bool`` reads and decodes the plane streams one at a time (scratch buffer sized
+  to the largest stream) and closes the file; ``close()`` closes the file after
+  an aborted load. Only one staged load can be active at a time. No seek or
+  reopen is needed.
+* ``read_header(str filename, ^^Header header) -> bool`` reads just the
+  header and closes the file.
+* ``load(str filename, ^^Target target) -> bool`` is a one-shot
+  load-parse-decode convenience routine.
+* ``load_palette(^^graphics.ViewPort vp, ^^Header header, pointer palette)``
+  applies the palette with ``LoadRGB4`` on ECS or ``graphics.load_palette`` on
+  AGA, clamping the base colours for EHB/HAM.
+* ``load_palette_bare(^^Header header, pointer palette)`` writes the palette
+  directly to the COLORxx registers for bare-metal programs, using
+  ``custom.set_aga_color`` on AGA or ``custom.load_colors_ocs`` on ECS/OCS.
+
+The API is split into separate subroutines because the format is ordered:
+header, palette, then compressed plane streams. ``open`` and ``read_palette``
+consume the first two pieces sequentially from one open file handle (no seek or
+reopen), letting the application apply the palette before ``continue_load``
+decodes the planes. ``continue_load`` reads one compressed plane stream at a
+time with a scratch buffer sized to the largest stream instead of buffering the
+whole payload. Callers that only need header metadata or palette data can stop
+after the corresponding step, and ``close`` cleans up an aborted staged load.
+Palette application is separate from decoding because OS ViewPorts and
+bare-metal COLORxx registers are updated differently.
+
+``examples/amiga/izxviewer.p8`` uses the staged flow: it opens the file, reads
+the palette, opens a screen or window matching the image dimensions, applies
+the palette, then continues loading the image planes. It skips the optional
+mask in the demo.
+
 Amiga/m68k specifics in cross-target libraries
 ----------------------------------------------
 
@@ -671,6 +751,13 @@ additions:
 - ``lists`` - on amiga500/amiga1200 it wraps ``exec.library`` and uses the real
   Exec ``MinList``/``MinNode``/``Node`` layouts.
 - ``math`` - ``mul32`` compiles to a single m68k multiply instruction.
+- ``strings`` - m68k text is ISO-8859-1/ASCII, so the ``_iso`` variants
+  (``lowerchar_iso``, ``upperchar_iso``, ``lower_iso``, ``upper_iso``,
+  ``compare_nocase_iso``) are aliases of their non-``_iso`` counterparts.
+  ``split`` stores token addresses in a ``pointer`` array on m68k (rather than
+  the 16-bit ``uword`` array used on 6502 targets). ``findstr`` returns the
+  ``(index, found)`` tuple on m68k because a normal function call cannot safely
+  return its status through the carry flag.
 - ``sorting`` - m68k provides the ``uw``/``ul`` (word/long) variants only, no
   byte variants.
 - ``sys`` - m68k adds ``cpuAtLeast68020()``, ``exec_version()`` and
@@ -685,4 +772,5 @@ additions:
 
 A few more cross-target modules (``compression``, ``conv``, ``coroutines``,
 ``lineclip`` and ``strings``) ship a separate m68k implementation but expose
-the same API as on the other targets.
+the same API as on the other targets, except for the ``strings`` differences
+listed above.

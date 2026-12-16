@@ -64,10 +64,13 @@ Math
     Supported for integer types only, for floats use ``floats.clampf()`` instead.
 
 :index:`divmod` (dividend, divisor)
-    Returns quotient and remainder of the division as two ubyte or uword values.
+    Returns quotient and remainder of the division as two ubyte, uword, byte or word values.
     Performs the division only once. Using '/' and '%' separately
     would perform the division twice, so using divmod is much more efficient for this.
-    **Clobbers:** ``cx16.r15`` (stores the remainder there).
+    Signed (``byte``/``word``) division truncates the quotient toward zero, and the remainder
+    takes the sign of the dividend: ``divmod(-7, 3)`` returns -2 and -1, ``divmod(7, -3)`` returns -2 and 1.
+    This is the same on all targets. Signed divmod is available on the 6502 targets, the m68k targets and the virtual target.
+    **Clobbers:** ``cx16.r15`` (stores the remainder there, for the uword and word versions).
     The ``%`` operator on its own used to also clobber ``cx16.r15`` but now preserves it.
 
 :index:`gcd` (a, b)
@@ -954,6 +957,9 @@ floats
 .. note::
     Floating point support is available on most cbm-compatible targets (except the C128 for now), and the virtual, llvm32 and llvm64 targets.
     On the X16, make sure rom bank 4 is still active before doing floating point operations (it's the bank that contains the fp routines).
+    The Microsoft float multiplication used by the CBM rom routines can raise a false ``?OVERFLOW ERROR`` for products that do fit,
+    when the mantissa product falls below 0.5 and the exponent check fires before normalisation. For example ``9.999999e21 * 1e16``
+    fails on the C64 and the X16. ``floats.parse()`` is not affected. Prog8 does not work around this, to keep ordinary multiplication fast.
     On the C64, you have to make sure the Basic ROM is still banked in (same reason).
     On the ``qemu68k``, ``amiga500`` and ``amiga1200`` targets, floating point support requires a 68020 or better CPU with an 68881/68882 FPU.
     Every float operation, including the ``floats`` module's own ``print()`` and ``parse()``, is emitted as a direct FPU instruction,
@@ -1023,8 +1029,21 @@ Provides definitions for the ROM/Kernal subroutines and utility routines dealing
 
 ``parse (stringvalue)``
     Parses the string value as floating point number.
-    Warning: this routine may stop working on the Commander X16 when a new ROM version is released,
-    because it uses an internal BASIC routine. Then it will require a fix.
+    Like BASIC's ``VAL``, spaces are skipped and parsing stops at the first character that is not part of
+    the number, so ``"12a34"`` gives 12.0, and an empty string gives 0.0.
+
+    The result keeps 9 significant digits: further digits only move the decimal point. A value above the
+    largest float saturates to +-``MAX_FLOAT``, and a value below the smallest float gives 0.0. No error is
+    raised in either case.
+
+    This routine is available on the Commander X16, the Commodore 64 and the PET 32. The three targets share
+    one implementation in the ``floats`` library code. It only uses the floating point routines of the
+    machine and the zero page variables the compiler allocates for it. It does not use BASIC's ``VAL`` or
+    ``FREADSTR``, nor the string heap, and it needs no particular ROM version.
+
+    On the Amiga and QEMU 68k targets this is a native routine that uses the 68881/68882 FPU (the FPU
+    requirement is described in the compiling chapter). On the virtual target the host's number conversion
+    is used, so the digit count and the edge cases can differ from the 6502 targets.
 
 ``pow (base, power)``
     Raises the base to the given power.
@@ -2043,22 +2062,25 @@ searching
     Returns true if string ends with suffix, otherwise false
 
 ``find (string, char) -> ubyte index, bool found``
-    Locates the first index of the given character in the string, and a boolean (in Carry flag)
-    to say if it was found at all. If the character is not found, index 255 (and false) is returned.
+    Locates the first index of the given character in the string and returns whether it was found.
+    If the character is not found, index 255 (and false) is returned. On 6502 targets the
+    boolean is also available in the Carry flag.
     You can consider this a safer way of checking if a character occurs
     in a string than using an `in` containment check - because this find routine
     properly stops at the first 0-byte string terminator it encounters in case the string was modified.
 
 ``find_eol (string) -> ubyte index, bool found``
-    Locates the first End Of Line character in the string, and a boolean (in Carry flag)
-    to say if it was found at all. If no line ending is found, index 255 (and false) is returned.
+    Locates the first End Of Line character in the string and returns whether it was found.
+    If no line ending is found, index 255 (and false) is returned. On 6502 targets the
+    boolean is also available in the Carry flag.
     This is a convenience function that treats both CR (13) and LF (10) as a possible line ending.
 
 ``findstr (haystack, needle) -> ubyte index``
     Searches for the ``needle`` string in the ``haystack`` string.
-    If found, returns the index in haystack where the needle first occurs, with the Carry flag set.
-    If the needle doesn't occur, returns 255 (an invalid index) with the Carry flag clear.
-    An empty needle is considered to be found at index 0.
+    If found, returns the index in haystack where the needle first occurs. If the needle doesn't
+    occur, returns 255 (an invalid index). An empty needle is considered to be found at index 0.
+    On 6502 and virtual targets, the Carry flag also reports whether it was found; on m68k,
+    the routine returns both the index and a boolean.
 
 ``pattern_match (string, pattern) -> bool`` (not on Virtual target)
     Returns true if the string matches the pattern, false if not.

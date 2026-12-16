@@ -301,33 +301,40 @@ internal class BinaryOpAssignmentsGen(
                 return true
             }
             expr.type.isSignedByte -> {
-                asmgen.errors.err("remainder can only be used on unsigned integer operands on 6502 target for now", expr.right.position)
+                assignmentAsmGen.assignExpressionToRegister(expr.left, RegisterOrPair.A, true)
+                if(!directIntoY(expr.right)) asmgen.out("  pha")
+                assignmentAsmGen.assignExpressionToRegister(expr.right, RegisterOrPair.Y, true)
+                if(!directIntoY(expr.right)) asmgen.out("  pla")
+                asmgen.out("  jsr  prog8_math.divmod_b_asm")
+                asmgen.out("  lda  prog8_math.divmod_b_asm._remainder")
+                if(target.register!=RegisterOrPair.A)
+                    assignmentAsmGen.assignRegisterByte(target, CpuRegister.A, true, true)
                 return true
-                // TODO implement the signed remainder asm routine
-//                assignmentAsmGen.assignExpressionToRegister(expr.left, RegisterOrPair.A, true)
-//                if(!directIntoY(expr.right)) asmgen.out("  pha")
-//                assignmentAsmGen.assignExpressionToRegister(expr.right, RegisterOrPair.Y, true)
-//                if(!directIntoY(expr.right)) asmgen.out("  pla")
-//                asmgen.out("  jsr  prog8_math.divmod_b_asm")
-//                if(target.register==RegisterOrPair.A)
-//                    asmgen.out("  cmp  #0")     // fix the status register
-//                else
-//                    assignmentAsmGen.assignRegisterByte(target, CpuRegister.A, true, true)
-//                return true
             }
             expr.type.isSignedWord -> {
-                asmgen.errors.err("remainder can only be used on unsigned integer operands on 6502 target for now", expr.right.position)
+                asmgen.assignWordOperandsToAYAndVar(expr.right, expr.left, "P8ZP_SCRATCH_W1")
+                asmgen.out("  jsr  prog8_math.divmod_w_asm")
+                assignmentAsmGen.assignVariableWord(target, "P8ZP_SCRATCH_W2", DataType.WORD)
                 return true
-                // TODO implement the signed remainder asm routine
-//                asmgen.assignWordOperandsToAYAndVar(expr.right, expr.left, "P8ZP_SCRATCH_W1")
-//                asmgen.out("  jsr  prog8_math.divmod_w_asm")
-//                assignmentAsmGen.assignVariableWord(target, "cx16.r15", DataType.WORD)
-//                return true
             }
             expr.type.isLong -> {
-                asmgen.errors.err("remainder can only be used on unsigned integer operands on 6502 target for now", expr.right.position)
+                asmgen.assignExpressionToRegister(expr.left, RegisterOrPair.R12R13, true)
+                if(!assignmentAsmGen.isRightTrivial(expr.right))
+                    asmgen.pushLongRegisters(RegisterOrPair.R12R13, 1)
+                asmgen.assignExpressionToRegister(expr.right, RegisterOrPair.R14R15, true)
+                if(!assignmentAsmGen.isRightTrivial(expr.right))
+                    asmgen.popLongRegisters(RegisterOrPair.R12R13, 1)
+                asmgen.out("  jsr  prog8_math.div_longs")
+                asmgen.out("  lda  P8ZP_SCRATCH_W1")
+                asmgen.out("  sta  cx16.r14")
+                asmgen.out("  lda  P8ZP_SCRATCH_W1+1")
+                asmgen.out("  sta  cx16.r14+1")
+                asmgen.out("  lda  P8ZP_SCRATCH_W2")
+                asmgen.out("  sta  cx16.r15")
+                asmgen.out("  lda  P8ZP_SCRATCH_W2+1")
+                asmgen.out("  sta  cx16.r15+1")
+                assignmentAsmGen.assignRegisterLong(target, RegisterOrPair.R14R15)
                 return true
-                // TODO implement the signed long remainder asm routine
             }
             else -> return false
         }
@@ -383,6 +390,19 @@ internal class BinaryOpAssignmentsGen(
     }
 
 
+    // True when the expression is guaranteed to hold 0..255: an unsigned byte,
+    // possibly under widening casts. A signed-byte cast anywhere in the chain
+    // rules it out - cos8()/sin8() table elements are ubyte but hold signed
+    // values, so unwrapping blindly would treat a negative value as unsigned.
+    private fun isZeroExtendedUnsignedByte(expr: PtExpression): Boolean {
+        var e = expr
+        while (e is PtTypeCast) {
+            if (e.type.isSignedByte) return false
+            e = e.value
+        }
+        return e.type.isUnsignedByte
+    }
+
     internal fun optimizedMultiplyExpr(expr: PtBinaryExpression, target: AsmAssignTarget): Boolean {
         val value = expr.right.asConstInteger()
         if(value==null) {
@@ -414,13 +434,13 @@ internal class BinaryOpAssignmentsGen(
                         asmgen.out("  jsr  verafx.muls16")
                         assignmentAsmGen.assignRegisterpairWord(target, RegisterOrPair.AY)
                         return true
-                    } else if (asmgen.unwrapCasts(expr.left).type.isUnsignedByte || asmgen.unwrapCasts(expr.right).type.isUnsignedByte) {
-                        // One operand is an unsigned byte (possibly under an implicit widening cast,
-                        // hence unwrapCasts).  The general path would zero-extend it into a full word
-                        // and run 16 shift-add iterations even though only 8 bits are significant, so
-                        // use the 16x8 routine instead.  isUnsignedByte matters: a signed byte is
-                        // sign-extended into A/Y and multiply_ubyte_word deliberately ignores the high
-                        // byte, so it would compute the unsigned product instead.
+                    } else if (isZeroExtendedUnsignedByte(expr.left) || isZeroExtendedUnsignedByte(expr.right)) {
+                        // One operand is an unsigned byte (possibly under an implicit widening cast).
+                        // The general path would zero-extend it into a full word and run 16 shift-add
+                        // iterations even though only 8 bits are significant, so use the 16x8 routine
+                        // instead.  A signed byte is sign-extended into A/Y and multiply_ubyte_word
+                        // deliberately ignores the high byte, so it would compute the unsigned product
+                        // instead - hence the checks in isZeroExtendedUnsignedByte below.
                         //
                         // multiply_ubyte_word wants the 8-bit value in A and the word in the variable.
                         // assignWordOperandsToAYAndVar(left, right, var) puts `left` in AY and `right`
@@ -428,7 +448,7 @@ internal class BinaryOpAssignmentsGen(
                         // the low 16 bits of the product are wanted and that is commutative mod 2^16,
                         // so swapping the operands is safe.  (Prog8 rejects mixed signedness, so the
                         // other operand here is always an unsigned word.)
-                        if (asmgen.unwrapCasts(expr.left).type.isUnsignedByte)
+                        if (isZeroExtendedUnsignedByte(expr.left))
                             asmgen.assignWordOperandsToAYAndVar(expr.left, expr.right, "prog8_math.multiply_ubyte_word.multiplier")
                         else
                             asmgen.assignWordOperandsToAYAndVar(expr.right, expr.left, "prog8_math.multiply_ubyte_word.multiplier")

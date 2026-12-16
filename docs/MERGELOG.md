@@ -96,6 +96,84 @@ under a heading says that it was looked at. One line for each change, with the c
 
 ## Entries
 
+## master ebb3cf8c5 .. 660915201, merged 2026-12-15
+
+### Language and grammar
+nothing (`union` is a keyword in the syntax files now, 8be5d7653)
+
+### Builtin functions
+- `divmod()` takes `byte` and `word` arguments on the 6502 targets too; the quotient truncates toward zero and the
+  remainder has the sign of the dividend, as on the virtual and m68k targets (5ca92eb3f)
+
+### Library
+- c64, cx16, pet32: `floats.parse(str value) -> float` is written in Prog8 in `shared_floats_functions.p8`, no longer
+  an asmsub with the string in AY and the result in FAC1; `floats.FREADSTR` (c64) and `floats.VAL_1` (cx16) are gone
+  (5e855f35e)
+- math.asm: new `remainder_b_asm` and `remainder_w_asm` (signed remainder), and the signed byte division now gives
+  the remainder the sign of the dividend (5ca92eb3f)
+- Amiga: new module `izx` (IZX images: `read_header`, `read_palette`, `load`, `load_palette`, `continue_load`, ...)
+  (eb5d4c94b, 376765bd9)
+- m68k: `math` gets `direction`, `direction_qd`, `direction_sc`, `atan2`; `strings` gets `isdigit`, `isupper`,
+  `islower`, `isletter`, `isspace`, `isprint`, `lower`, `upper`, `find`, `rfind`, `contains`, `left`, `right`,
+  `slice`, `append`, `compare_nocase`, `findstr`, `startswith`, `endswith`, `split`, `strip`, `trim`, `next_token`,
+  `pattern_match` and their variants (c90a6a849, fab5388be)
+
+### IR
+- a code chunk can have the attribute `JUMPTABLE="true"` (a `%jmptable` stub list); the peephole optimizer, the
+  chunk joining and the SSA split leave such a chunk alone (630eb3bd4)
+
+### Errors and warnings
+- `private` is checked for dotted, indexed and dereferenced access too: `other.table[1]` and `other.hidden.inner`
+  are errors now (76aed9e11)
+- signed `divmod()` and signed or long `%` are no longer refused on the 6502 targets (5ca92eb3f)
+- m68k: warnings for an array of an odd-sized struct and a multi-byte struct field at an odd offset (ba0b5c364);
+  the rule about `jsr`/`jmp` through `(a6)` in inline asm applies to the Amiga targets only (3c3637a9f)
+
+### Command line
+- `-noopt` still removes unused subroutines, variables, blocks and modules (d8f88198d)
+
+### Conventions of 6502 programs
+- C64 `floatsafe`: `$73-$8a` (CHRGET and TXTPTR) are no longer given to variables (d8f88198d)
+- signed `%` and `divmod()` truncate toward zero, the remainder has the sign of the dividend; `%=` on a negative
+  long gave the magnitude of the remainder (5ca92eb3f)
+
+### Bugs fixed
+- `when` rewritten to a jump table lost statements that the optimizer had inserted into a choice body; the rewrite
+  is a separate pass, `WhenOptimizer`, now (11f4a358e, issue 261)
+- the inliner didn't substitute parameters in a containment check or a range expression (4be6ce955), and gave a
+  compound return of an inlined sub the wrong scope (3c3637a9f); `ContainmentCheck.linkParents` recursed (fab5388be)
+- 6502: a signed word times a signed byte from `cos8`/`sin8` was taken as unsigned (85d309f33)
+- `&ptr^^.field[index]` crashed the IR code generator (85d309f33)
+- new6502: asmsub addresses in static initializers were removed as unused, and jump table stubs were optimized
+  (630eb3bd4)
+- two compile time problems, in `AstChecker` and the m68k `AsmOptimizer` (660915201)
+- U94 passes on `master` now (76aed9e11) and is removed from `docs/UPSTREAM-ISSUES.md`
+- U79: its repro passes on `master` (85d309f33), but a `ubyte` variable index into a byte array field still crashes
+  the compiler; the item stays, with the new repro `bugs/u79_address_of_array_field_byte_index.p8`
+- U87: the repro prints the right values on `master` because the register numbers no longer meet; the numbering is
+  unchanged, so the item stays. U136 is narrowed to the cells other than `$73-$8a`
+- checked on `master` at 660915201: all repros of `bugs/check.py`; only U79 (the old repro) and U94 pass. The repros that need an
+  emulator (U31, U40, U49, U59, U62, U63, U66, U69, U71, U73, U74, U76, U80, U82-U87, U90, U92) give the same code
+  in their own blocks as on `master` at ebb3cf8c5, apart from U87 (run on qemu68k, see above)
+
+### LLVM branch only
+- `C64Zeropage.kt`: upstream's removal of `$73-$8a` is taken, and the branch's U136 cells are added to it
+- the `when` rewrite moved from `StatementOptimizer` to the new `WhenOptimizer`: the branch's two changes go with
+  it, no jump table for the llvm targets (they make a switch) and no dangling end label when every choice body ends
+  in a return or goto
+- `SimplifiedAstMaker`: the branch keeps its U79 fix instead of upstream's rewrite of `&ptr^^.field[index]`, which
+  fails the branch's tests with a `ubyte` index (an internal error on the IR targets, a wrong address on 6502)
+- test files: the tests of both sides are kept; the test helpers take both `outputFile`/`loadAddress` and
+  `ignoreFootguns`; the example sizes are upstream's, plus the differences the branch already had (its own fixes
+  and zero page lists), which are the same as before the merge
+- syntax files: the branch's keyword lists are kept (they have `union` and `enum` already)
+- every symbol dump regenerated with `make symboldumps`
+
+### Nothing for p8p8
+- the prog8-coder skill and review prompt, design notes in `ideas/`, the cx16 `bullethell` example, the floatparse
+  example and its tests (added, then removed), Amiga docs (41ba565b9, 5f9643930, f13fe6b60, 984a0b74a, 38ea1b769,
+  e3e7ab57a, feb8faf43, 16c729c95, a7481874a)
+
 ## master 2a57b4d2a .. ebb3cf8c5, merged 2026-12-06
 
 ### Language and grammar

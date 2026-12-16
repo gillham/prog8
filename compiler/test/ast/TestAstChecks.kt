@@ -21,6 +21,7 @@ import prog8.code.ast.printAst
 import prog8.code.core.BaseDataType
 import prog8.code.core.DataType
 import prog8.code.core.RegisterOrStatusflag
+import prog8.code.target.Amiga500Target
 import prog8.code.target.C64Target
 import prog8.code.target.Cx16Target
 import prog8.code.target.LlvmTarget
@@ -444,6 +445,63 @@ main {
         errors.warnings[0] shouldContain "footgun"
         errors.warnings[1] shouldContain "footgun"
         errors.warnings[2] shouldContain "footgun"
+    }
+
+    test("m68k misaligned struct fields get a footgun warning") {
+        val src = """
+main {
+    struct S {
+        ubyte a
+        uword b
+        ubyte c
+        long d
+        ubyte[2] e
+        uword[2] f
+        ubyte g
+        word h
+    }
+    sub start() { }
+}"""
+        val errors = ErrorReporterForTests(keepMessagesAfterReporting = true)
+        compileText(Amiga500Target(), false, src, outputDir, errors = errors, writeAssembly = false) shouldNotBe null
+        errors.errors.size shouldBe 0
+        errors.warnings.size shouldBe 2
+        errors.warnings[0] shouldContain "footgun"
+        errors.warnings[0] shouldContain "'b'"
+        errors.warnings[0] shouldContain "odd offset 1"
+        errors.warnings[1] shouldContain "'h'"
+        errors.warnings[1] shouldContain "odd offset 15"
+
+        errors.clear()
+        compileText(Qemu68kTarget(), false, src, outputDir, errors = errors, writeAssembly = false) shouldNotBe null
+        errors.warnings.size shouldBe 2
+
+        errors.clear()
+        compileText(C64Target(), false, src, outputDir, errors = errors, writeAssembly = false) shouldNotBe null
+        errors.warnings.size shouldBe 0
+
+        errors.clear()
+        compileText(Amiga500Target(), false, src, outputDir, errors = errors, writeAssembly = false, ignoreFootguns = true) shouldNotBe null
+        errors.warnings.size shouldBe 0
+    }
+
+    test("m68k odd-sized struct arrays get a footgun warning") {
+        val src = """
+main {
+    struct Item { uword a  ubyte b }
+    struct Bytes { ubyte[3] b }
+    Item[4] items
+    Item[1] single
+    Bytes[4] bytes
+    sub start() { }
+}"""
+        val errors = ErrorReporterForTests(keepMessagesAfterReporting = true)
+        compileText(Amiga500Target(), false, src, outputDir, errors = errors, writeAssembly = false) shouldNotBe null
+        errors.errors.size shouldBe 0
+        errors.warnings.size shouldBe 1
+        errors.warnings[0] shouldContain "footgun"
+        errors.warnings[0] shouldContain "'items'"
+        errors.warnings[0] shouldContain "'Item'"
     }
 
     test("slow direct memory stores are warned, fast forms are not") {
@@ -2285,6 +2343,30 @@ main {
         val errors = ErrorReporterForTests()
         compileText(Qemu68kTarget(), false, text, outputDir, errors = errors, writeAssembly = false) shouldNotBe null
         errors.errors.size shouldBe 0
+    }
+
+    test("qemu68k jsr through A6 is not treated as an AmigaOS library call") {
+        val text = """
+            main {
+                sub start() {
+                    foo()
+                }
+                asmsub foo() {
+                    %asm {{
+                        jsr -942(a6)
+                        rts
+                    }}
+                }
+            }
+            """
+        val errors = ErrorReporterForTests(keepMessagesAfterReporting = true)
+        compileText(Qemu68kTarget(), false, text, outputDir, errors = errors, writeAssembly = false) shouldNotBe null
+        errors.errors.size shouldBe 0
+        errors.warnings.none { "changes D6" in it } shouldBe true
+
+        val amigaErrors = ErrorReporterForTests(keepMessagesAfterReporting = true)
+        compileText(Amiga500Target(), false, text, outputDir, errors = amigaErrors, writeAssembly = false) shouldNotBe null
+        amigaErrors.warnings.any { "changes D6" in it } shouldBe true
     }
 
     test("6502 asmsub may still declare clobbers") {

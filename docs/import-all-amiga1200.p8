@@ -33,6 +33,7 @@
 %import dos
 %import graphics
 %import intuition
+%import izx
 %import easygfx
 %import utility
 %import lowlevel
@@ -42,3 +43,9 @@
 %import playfield
 %import sound
 %import trackdisk
+%import arena
+%import ahi
+%import bcd
+%import diskfont
+%import sockets
+%import usergroup
