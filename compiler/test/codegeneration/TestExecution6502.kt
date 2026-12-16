@@ -718,6 +718,38 @@ class TestExecution6502 : FunSpec({
         machine.assertMemory(0x2003, 0x00)
     }
 
+    test("multiply_longs with a multiplier whose set bits are all above its low byte") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &ubyte poweroff = $f203
+                &long r1 = $2000
+                &long r2 = $2004
+                &long r3 = $2008
+                sub start() {
+                    uword @shared a = 257
+                    uword @shared b = 1024
+                    long @shared big = $20000
+                    long @shared seven = 7
+                    long @shared minus = -1024
+                    r1 = a as long * b
+                    r2 = seven * big
+                    r3 = seven * minus
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+        val compileResult = compileText(Cx16Target(), false, src, outputDir)
+        val machine = compileResult!!.simulate(maxCycles = 100000)
+        fun long(addr: Int) = (0..3).sumOf { (machine.ram[addr+it].toLong() and 0xff) shl (8*it) }
+        long(0x2000) shouldBe 0x00040400L
+        long(0x2004) shouldBe 0x000e0000L
+        long(0x2008) shouldBe 0xffffe400L
+    }
+
     test("double increment/decrement of uword struct field via typed pointer") {
         val src = $$"""
             %option no_sysinit

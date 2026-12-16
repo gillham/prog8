@@ -23,12 +23,20 @@ class PETZeropage(options: CompilationOptions) : Zeropage(options) {
 
         when (options.zeropage) {
             ZeropageType.FULL -> {
-                free.addAll(0x00u..0xffu)
-                free.removeAll(listOf(0x8du, 0x8eu, 0x8fu, 0x97u, 0x98u, 0x99u, 0x9au, 0x9bu, 0x9eu, 0xa7u, 0xa8u, 0xa9u, 0xaau))        // these are updated/used by IRQ
+                // not the IRQ/BRK/NMI vectors $90-$95, and not what the IRQ handler and the screen editor use
+                free.addAll(0x00u..0x8bu)
+                free.addAll(listOf(0x96u, 0x9cu, 0x9du))
+                free.addAll(0x9fu..0xa5u)
+                free.addAll(0xabu..0xc3u)
+                free.addAll(0xc7u..0xe2u)
+                free.addAll(0xe7u..0xf7u)
+                free.addAll(0xfbu..0xffu)
             }
             ZeropageType.KERNALSAFE -> {
-                free.addAll(0x00u..0xffu)
-                free.removeAll(listOf(0x8du, 0x8eu, 0x8fu, 0x97u, 0x98u, 0x99u, 0x9au, 0x9bu, 0x9eu, 0xa7u, 0xa8u, 0xa9u, 0xaau))        // these are updated/used by IRQ
+                // BASIC's variables only: from $ab up is the KERNAL's and the screen editor's
+                free.addAll(0x00u..0x0fu)
+                free.addAll(0x11u..0x76u)
+                free.addAll(0x79u..0x8bu)
             }
             ZeropageType.FLOATSAFE,
             ZeropageType.BASICSAFE -> {

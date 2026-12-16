@@ -165,7 +165,7 @@ class TestCompilerOnExamplesC64: FunSpec({
             ExampleSizes("vera64-balloonflight", c64SizeOptimized=4638, c64SizeUnoptimized=9388),
             ExampleSizes("vera64-bobs", c64SizeOptimized=2707, c64SizeUnoptimized=4387),
             ExampleSizes("vera64-kefrenbars", c64SizeOptimized=2627, c64SizeUnoptimized=6107),
-            ExampleSizes("turtle-gfx", c64SizeOptimized=2690, c64SizeUnoptimized=2801),
+            ExampleSizes("turtle-gfx", c64SizeOptimized=2700, c64SizeUnoptimized=2850),
             ExampleSizes("wizzine", c64SizeOptimized=1055, c64SizeUnoptimized=2649),
             // boingball, cube3d, tehtriz are in BothC64andCx16
         ),

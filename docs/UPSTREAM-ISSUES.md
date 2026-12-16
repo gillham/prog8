@@ -877,3 +877,39 @@ Keeping the list: add new items at the end with the next number, and remove an i
   `codeGenIntermediate/test/TestIRPeepholeOpt.kt`: `load r2,#5`, `add r1,#1`, `addr r1,r2` adds 2 to r1 instead of 6.
   Not seen in a compiled program yet: the constant folding in the AST usually leaves no such load.
 - Branch: fixed; the pass stops after such a removal and the next round goes on.
+
+**U135. A long times a long is 0 when the multiplier's set bits are all above its low byte (6502 targets)**
+- Where: `multiply_longs` in `compiler/res/prog8lib/math.asm`: the early exit after the multiplier is shifted right
+  tests `P8ZP_SCRATCH_W1` and `P8ZP_SCRATCH_W2`, the low bytes of its two words, and ends the loop while a bit is
+  still in `P8ZP_SCRATCH_W1+1` or `P8ZP_SCRATCH_W2+1`.
+- Repro: the test "multiply_longs with a multiplier whose set bits are all above its low byte" in
+  `compiler/test/codegeneration/TestExecution6502.kt`: `257 as long * 1024`, `7 * $20000` and `7 * -1024` are 0.
+- Branch: fixed; the exit tests all four bytes.
+
+**U136. The C64 `floatsafe` zero page list has cells that the BASIC ROM's float routines use**
+- Where: `C64Zeropage.kt`: `FLOATSAFE` is `KERNALSAFE` minus the float accumulators, and keeps `$07` (INT, for
+  `floor`, `ceil`, `round`), `$0d` (GIVAYF writes the type flag: every integer that becomes a float), `$14-$15`
+  (GETADR), `$47` (FOUT), `$4e-$52` (the third temporary float: `sqrt`, `pow`) and `$73-$8a` (CHRGET, code that VAL
+  runs for `floats.parse`). The ROM bytes at `$b393` (`stx $0d`), `$bce4`, `$b808` and `$be9d` show the stores.
+- Repro: a program with many `ubyte @zp` variables that calls the float library sees some of them change; with
+  `floats.parse` the variables in `$73-$8a` overwrite CHRGET and the program hangs (seen in VICE by p8p8).
+- Branch: fixed; those cells are out of the list.
+
+**U137. The `full` and `kernalsafe` zero page lists give out cells the KERNAL's interrupt handler uses (PET, C64, C128)**
+- Where: `PETZeropage.kt`: `full` and `kernalsafe` are `$00-$ff` minus a few cells, so they include the IRQ, BRK and NMI
+  vectors at `$90-$95` (the editor ROMs do `jmp ($0090)` at `$e452`) and the screen editor's cells from `$ab` up.
+  `C64Zeropage.kt` `full`: the IRQ at `$ea31` writes `$c6` and, when the cursor blinks, `$cd-$cf` and through
+  `($d1),y` and `($f3),y`. `C128Zeropage.kt` `full`: the handler writes `$e2-$e3`, `$f1` and reads `$d7-$d9`,
+  `$e0-$e1`, `$ec` (found with p8p8's ROM tracer, not run in an emulator). The custom target examples
+  `tinyc64.properties` and `tinypet.properties` had the same lists.
+- Repro: PET `%zeropage kernalsafe` with 100+ assigned `@requirezp` variables, `txt.print` and `sys.wait(20)` never
+  returns in xpet; C64 `%zeropage full` with 205 zeroed `@requirezp` variables and `sys.wait(400)` finds 3 changed.
+- Branch: fixed; PET `full` is `$00-$8b,$96,$9c-$9d,$9f-$a5,$ab-$c3,$c7-$e2,$e7-$f7,$fb-$ff` and `kernalsafe`
+  `$00-$0f,$11-$76,$79-$8b`; C64 and C128 `full` leave out the cells above.
+
+**U138. `txt.setcc` writes the colour to screen row + `$d400` when the screen was moved (C64, C128)**
+- Where: `c64/textio.p8` and `c128/textio.p8`: `setcc` takes the character address from `setchr._screenrows` and adds
+  `$d4` to its high byte for the colour, which is `$d800` only for a screen at `$0400`. A program that moves its
+  screen and patches `_screenrows` gets the colour in other memory; `setclr._colorrows` has the right address.
+- Repro: make row 0 of `setchr._screenrows` `$5000` and call `txt.setcc(3, 0, 2, 5)`: the colour lands at `$2403`.
+- Branch: not fixed (library source; the screen at `$0400` is documented).

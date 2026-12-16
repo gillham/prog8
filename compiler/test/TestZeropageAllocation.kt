@@ -142,11 +142,11 @@ class TestC64Zeropage: FunSpec({
             .memtopAddress(0xffffu)
             .build()
         )
-        zp.availableBytes() shouldBe 207
+        zp.availableBytes() shouldBe 197
         zp.hasByteAvailable() shouldBe true
         zp.hasWordAvailable() shouldBe true
         var result = zp.allocate("", DataType.UWORD, null, null, errors)
-        zp.availableBytes() shouldBe 205
+        zp.availableBytes() shouldBe 195
         val loc = result.getOrElse { throw it } .address
         loc shouldBeGreaterThan 3u
         loc shouldNotBeIn zp.free
@@ -200,16 +200,16 @@ class TestC64Zeropage: FunSpec({
             .memtopAddress(0xffffu)
             .build()
         )
-        zp.availableBytes() shouldBe 207
+        zp.availableBytes() shouldBe 197
         // LONG requires 4 sequential bytes
         val result = zp.allocate("", DataType.LONG, null, null, errors)
         result.onErr { error(it.toString()) }
-        zp.availableBytes() shouldBe 203  // 207 - 4
+        zp.availableBytes() shouldBe 193  // 197 - 4
         // Allocate several LONGs
         repeat((1..10).count()) {
             zp.allocate("", DataType.LONG, null, null, errors).onErr { error(it.toString()) }
         }
-        zp.availableBytes() shouldBe 163  // 203 - 40
+        zp.availableBytes() shouldBe 153  // 193 - 40
     }
     test("testFloatAllocation") {
         val zp = C64Zeropage(CompilationOptions.builder(c64target)

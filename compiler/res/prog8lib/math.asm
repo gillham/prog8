@@ -308,7 +308,9 @@ _shift
             ; would only add zero, so skip them. Branch to the sign fixup and not to
             ; _done, or a negative product would never be negated.
             lda  P8ZP_SCRATCH_W1
+            ora  P8ZP_SCRATCH_W1+1
             ora  P8ZP_SCRATCH_W2
+            ora  P8ZP_SCRATCH_W2+1
             beq  _signfix
 
             dex
