@@ -1,0 +1,558 @@
+# 6502 codegen: open quality and correctness items
+
+This file collects the remaining open items for both 6502 code generation backends:
+
+- Sections 1-6 and Appendix A cover the default AST-based backend (`codeGenCpu6502`):
+  deferred compiler-only proposals for cheap memory stores at `constant + variable` addresses.
+  P5, P7a and P11 are deferred: no source file changes and no language changes are assumed or proposed.
+- Section 7 covers the experimental IR-based backend (`codeGenNew6502` + `codeGenIntermediate`):
+  open correctness and quality items. `-newcodegen` remains opt-in and not production ready.
+
+Applies to: 6502-family targets (c64, c128, pet32, cx16). The address-rebuild problem described
+in Part 1 does not exist in the m68k and virtual backends; see section 2.5.
+
+Verification note: every proposal in section 3 was checked against the working
+tree by reading the code and by compiling test cases with the local build.
+
+---
+
+## 1. TL;DR
+
+On a 6502, storing one byte at a runtime-computed address has exactly two cheap
+forms: an 8-bit index against a constant base (`sta BASE,x`, 5 cycles) or a zero
+page pointer (`sta (zp),y`, 6 cycles). Prog8's general memory-write syntax,
+`@(base + expr)`, maps to neither, so it rebuilds a 16-bit address into a
+scratch pair on every single store. That costs 26 to 29 cycles per store instead
+of 5 to 10, and because the address is an expression rather than a value, it
+cannot be carried across statements or loop iterations.
+
+| id | change | kind | fraction of a drawn screen (measured) | verified state | effort |
+|---|---|---|---|---|---|
+| P5 | pass three byte arguments in A/X/Y | calling convention | ~3-4% | DEFERRED: extra register save/restores outweigh the gain | - |
+| P7a | address strength reduction within a loop | IR / Simple AST | ~20% for bulk fill loops | DEFERRED: rare in examples (1/183 files, 0 hot loops); ZP tight on C64 | - |
+| P11 | inline small leaf subroutines | optimiser | ~8-10% | DEFERRED: rare in examples (1 sub, 31 call sites); 8-10% needs locals/memory-write bodies too | - |
+
+P7a would be the general solution for removing repeated address rebuilds across
+wide-offset loops, but it is deferred because the pattern is rare in practice.
+P5 and P11 are deferred as well.
+
+---
+
+## 2. Problem statement
+
+### 2.1 The shape
+
+Memory-mapped hardware, buffers and lookup tables are all written the same way
+in 6502 programs: a constant base plus a runtime offset.
+
+```prog8
+; independent of any particular program
+sub plot(ubyte x, ubyte y, ubyte value) {
+    uword offset = ROW_START[y] + x
+    @(SCREEN_BASE + (offset)) = value
+}
+```
+
+For the C64 that is `SCREEN_BASE = 1024` for the text matrix and
+`COLOUR_BASE = 55296` for colour RAM, and any drawing routine that walks a
+region ends up doing this twice per cell, once per array.
+
+### 2.2 Why the 6502 is awkward here
+
+The instruction set offers three memory addressing modes that involve a runtime
+value:
+
+| instruction form | cost | requirement |
+|---|---:|---|
+| `sta abs,x` | 5 | index must be 8-bit |
+| `sta abs,y` | 5 | index must be 8-bit |
+| `sta (zp),y` | 6 | a complete pointer must already be in zero page |
+
+`@(const + expr)` matches none of them: the base cannot be folded into an 8-bit
+index register, and because the base is inside the expression rather than in a
+pointer, there is nothing in zero page to store through. The backend therefore
+materialises the complete address into a scratch pair immediately before the
+store. That is correct, but it is the most expensive thing the store does, and
+it happens once per store.
+
+### 2.3 Cost model
+
+Measured by compiling and counting emitted instructions, per store:
+
+| source form | emitted addressing | cycles |
+|---|---|---:|
+| `@(const + (uword))` | scratch pair rebuild | 26 (variable in ZP), 28 (variable in BSS) |
+| `@(const + (ubyte))` | scratch pair rebuild plus `pha`/`pla` | 29 |
+| `@(zp_cursor)` | `sta (zp),y` | 10 |
+| `@(zp_cursor + small)` | `sta (zp),y` with `ldy #small` | 8 |
+| fixed-address array, 8-bit index | `sta BASE,y` | 11, or 5 if index and value are hoisted |
+| ideal | `sta BASE,x` | 5 |
+
+Two consequences that are not visible from the source:
+
+1. **An 8-bit offset does not help.** `@(BASE + (ubyte_var))` is the slowest
+   form in the table, because the value has to survive the pointer rebuild on
+   the stack.
+2. **A small offset does not help either, unless the base is inside the
+   cursor.** `@(zp_cursor + 1024)` falls back to the scratch path. Only a bare
+   `@(zp_cursor)` or an offset below 256 stays on the cheap path.
+
+### 2.4 The second-order effect
+
+Because the address is an expression and not a value, it cannot be reused. Two
+statements that store to the same offset in two different arrays build the
+address twice:
+
+```
+    ; @(SCREEN_BASE + (offset)) = value
+    lda  offset / sta W2 / lda offset+1 / clc / adc #>SCREEN_BASE / sta W2+1
+    ldy  #0 / lda value / sta (W2),y
+
+    ; @(COLOUR_BASE + (offset)) = colour     ; 26 cycles, same offset
+    lda  offset / sta W2 / lda offset+1 / clc / adc #>COLOUR_BASE / sta W2+1
+    ldy  #0 / lda colour / sta (W2),y
+```
+
+And in a loop, the same happens every iteration even though the offset only
+moved by one:
+
+```
+    ; while walking a region, 1000 iterations
+    lda  offset / sta W2 / lda offset+1 / clc / adc #>BASE / sta W2+1
+    ldy  #0 / lda #32 / sta (W2),y        ; 26-29 cycles to write one byte
+    inc  offset / ...
+```
+
+The equivalent hand-written or C-generated code keeps one pointer and increments
+it, so 1,000 stores cost about 6 cycles each instead of 26.
+
+### 2.5 Target scope: 6502 versus m68k and virtual
+
+This whole problem is an artefact of the 6502's 8-bit index registers and its
+lack of base-plus-index addressing. The other backends do not have it.
+
+**m68k.** The same source shape compiles to an indexed memory operand with the
+constant as a displacement, from a single `add.w` or directly in the
+instruction:
+
+```
+    ; @(CONST + v) = 32
+    move.b  #32,d2
+    moveq   #0,d0
+    move.b  v,d0
+    movea.l d0,a2
+    add.w   #CONST,a2
+    move.b  d2,(a2)
+
+    ; @(CONST + (w)) = 32   inside a loop
+    move.b  #32,d2
+    move.w  w,a2
+    move.b  d2,(CONST,a2)        ; base plus index, one instruction
+```
+
+No zero page, no scratch pair, no `pha`/`pla`, and 32-bit addresses with eight
+data and eight address registers. A 16-bit offset costs a `move.w`/`movea`
+pair, not a rebuild. The residual inefficiency on m68k is only that the backend
+recomputes `move.w w,a2` per store instead of strengthening into `(a2)+` across
+a loop body: worth a few cycles per store, not a 2.6x factor. That is tracked
+separately in the m68k codegen plan (`ideas/m68k-better-codegen.md`).
+
+**virtual.** The IR is a single opcode with base plus displacement:
+
+```
+storei.b r8.b,[r9.p+16384]
+```
+
+Again no zero page, no 8-bit index limit, and byte arrays may be large. Runtime
+cost is interpreter dispatch, identical for every address form.
+
+**cx16 / 65C02.** Same 8-bit index restriction, but `sta (zp)` without an index
+and `stz` exist, and zero page is more plentiful, so the workarounds are
+cheaper. The analysis still applies.
+
+Conclusion: the plan targets the 6502 backends. Nothing in it should change
+m68k or virtual codegen, and those backends should not be used as evidence for
+or against any proposal here.
+
+Note also that there are two 6502 backends in the tree: the default one
+(`codeGenCpu6502`, AST based, selected in `Compiler.kt:929-930`) and an
+experimental IR based one (`codeGenNew6502`, enabled with `-newcodegen`,
+documented as not for production). Their instruction sets differ: the new
+backend already has a `storex.b reg,[BASE+idx]` instruction that emits
+`sta BASE,x`, but it also has no register allocation and routes everything
+through a memory register file. Every proposal below states which backend it
+targets; all of them target the default backend.
+
+---
+
+## 3. Proposed compiler work
+
+Each proposal states where the code lives today, what it does now, what it
+should do, the expected saving, the safety conditions, and how it would be
+tested. Examples are generic; `BASE`, `BASE2`, `OFFSET` and `VALUE` stand for
+any constant base, offset variable and value.
+
+### P5. Pass three byte arguments in A/X/Y (DEFERRED)
+
+Target: default backend.
+
+Where: the gate is `FunctionCallAsmGen.optimizeIntArgsViaCpuRegisters`
+(:29-38); the call side is `useCpuRegistersForArgs` (:212-244, which throws for
+more than two at :242); the callee prologue is in `ProgramAndVarsGen.kt:564-594`
+(throws at :592). Argument staging into static cells is
+`argumentViaVariable` (:308-322). The current rule is documented in
+`docs/source/technical.rst:407-432`.
+
+Current state, verified: one parameter uses A (or AY), two byte parameters use
+A and Y, and anything else stages every argument into the subroutine's static
+parameter cells at 8 cycles each. A four-argument helper therefore costs about
+32 cycles of staging per call plus reloads inside the callee.
+
+Proposed: add a third register-only form: up to three byte-sized parameters in
+A, X and Y. A fourth and later parameter continues to use the cell. Only three
+places change, and only these three:
+
+1. the gate in `FunctionCallAsmGen.kt:29-38`;
+2. the call-side loader `useCpuRegistersForArgs` (:212-244), including the
+   register save/restore ordering already present for the two-argument case;
+3. the callee prologue in `ProgramAndVarsGen.kt:564-594`.
+
+X is the only free third register, and the caller must preserve it if the call
+is inside an expression that uses X (`FunctionCallAsmGen.kt:43-44` documents
+this constraint for the existing path). Keep the restriction to byte-sized
+parameters; mixed word+byte stays on the current path.
+
+Saving: about 16 cycles per call, 3-4% of screen construction in the measured
+workload where a store helper is called roughly 600 times per screen build.
+
+Conditions: ordinary `sub` only. `asmsub` and `extsub` use a separate path driven
+by declared registers (`argumentsViaRegisters`, :270-306) and are unaffected.
+
+Tests: assembly-output tests for 3 byte args (A/X/Y) and for 3 args where one is
+a word (must fall back to cells); a `simulate()` test that runs a three-argument
+subroutine and asserts the parameter values.
+
+### P7a. Address strength reduction within a loop (DEFERRED)
+
+Target: default backend. Kind: optimiser pass (Simple AST or IR), not a
+peephole.
+
+Where: new pass, plus codegen support for "address in a zero page slot". The
+existing zero page machinery is `VariableAllocator.kt:49-121` and the
+pointer-access helpers `AsmGen.kt:354-429` (`loadByteFromPointerIntoA`,
+`storeAIntoPointerVar`), which already choose between a direct `(zp),y` and a
+copy into `P8ZP_SCRATCH_PTR` based on `isZpVar`.
+
+Pattern:
+
+```prog8
+uword i = 0
+while (i < 1000) {
+    @(BASE + (i)) = 32
+    @(BASE2 + (i)) = 1
+    i += 1
+}
+```
+
+Recognition: a variable is used only as `const + v` in memory accesses and is
+updated only by constant amounts. Then `const + v` is an induction variable and
+can be replaced by a hidden zero page pointer that is bumped:
+
+```
+        lda  #<BASE / ldy #>BASE / sta PTR / sty PTR+1     ; once
+loop:   lda  #32 / ldy #0 / sta (PTR),y
+        lda  #1 / sta (PTR+delta),y                        ; or a second pointer
+        inc  PTR                                           ; or add the stride
+        ... loop control ...
+```
+
+Current per iteration is about 85 cycles for the two stores plus bookkeeping;
+optimal is about 44. Measured on a 1,000-cell clear: 90,000 cycles, of which
+roughly 46,000 is recoverable.
+
+Design constraints, verified:
+
+- **Zero page is the scarce resource.** On C64 with `basicsafe` the free pool is
+  14 bytes with only three 2-byte slots (`$9e`, `$b0`, `$be`) beyond the scratch
+  area (`TestZeropageAllocation.kt:119`, :181-185). A per-routine pointer is not
+  affordable. Use one shared, reloadable cache slot, or a single slot per
+  active loop nest, and fall back to the current code when no slot is free.
+- **Promotion is by declared type, not use.** `AstPreprocessor.kt:308-317`
+  auto-promotes only *pointer-typed* declarations; a plain `uword` used as an
+  indirect pointer is placed by the `DONTCARE` heuristic (usage count weighted
+  by loop depth, `VariableAllocator.kt:137-170`). If the pass introduces a
+  hidden pointer, it should be allocated as `PREFER_ZEROPAGE` and counted in the
+  same budget.
+- The pointer must be routine-owned (a normal variable) so calls cannot clobber
+  it; the shared `P8ZP_SCRATCH_*` pairs cannot be cached across statements.
+- Invalidate on any write to the variable that is not a constant add, and on
+  control flow entering the loop other than at its head.
+
+Where: a new pass after the AST optimisers, or an extension of the existing
+optimiser modules; it needs the loop structure, so Simple AST is the natural
+level, and codegen support for addressing through a chosen ZP slot.
+
+Tests: `simulate()`-based tests are the right tool (they run generated code and
+assert on memory); use a loop that writes a region and assert both the written
+bytes and that the generated assembly contains the pointer increment and no
+per-iteration address rebuild. Also test invalidation: a write to the index
+variable inside the loop must fall back to the current form.
+
+Deferred: the pattern is rare in practice. Across all 183 bundled example files,
+only one contains `@(CONST + induction_var)` in a loop
+(`examples/c64/plasma.p8:124`, a one-time charset generation loop), and none
+of the 65 cx16 examples do. Hot drawing loops in the examples already use
+hand-written `@zp` cursor variables (for example
+`examples/c64/plasma.p8:95-108` and `examples/c64/starfield.p8`) or typed
+pointer arrays. On C64 zero page is the binding constraint (14 usable bytes,
+three 2-byte slots); on cx16 zero page is plentiful (`CX16Zeropage` frees
+0x22..0x7f in `BASICSAFE`), but the pattern is even rarer there. On m68k
+there is no zero page and the address is encoded as a displacement or index in
+the instruction, so this proposal does not apply.
+
+### P11. Inline small leaf subroutines (DEFERRED)
+
+Target: optimiser. **Corrected: an inliner exists and works; the limitation is a
+6502-only parameter count restriction.**
+
+Where: `codeOptimizers/src/prog8/optimizer/Inliner.kt` (registration and
+eligibility at :53-186; per-call-site checks at :271-346), invoked from
+`optimizeAst()` via `Extensions.kt:60-62`, which skips it when optimisations are
+disabled. `inline` is a real language keyword (grammar :32, `sub` :362,
+`asmsub` :379; parser sets it at `Antlr2KotlinVisitor.kt:639`/`:684`).
+
+Current state, verified:
+
+- Auto-inline requires: not an `asmsub`, **at most one parameter**, no register
+  parameters, no locals, one body statement (or two where the second is an empty
+  return), no recursion (:166-186).
+- More than one parameter is only supported on m68k (:283-319). On 6502 an
+  explicit `inline` on a multi-parameter sub is therefore still rejected at the
+  call site.
+- Statement call sites additionally require "one body statement, optionally
+  followed by empty return" (:481-490).
+- `inline asmsub` is different: it is copied literally at the call site
+  regardless of optimisation (`FunctionCallAsmGen.kt:78-85`).
+
+So a small store helper with three or four byte parameters can never be
+inlined today, on either the automatic or the explicit path.
+
+Proposed: lift the one-parameter restriction for 6502. This does not depend on
+P5 (which is deferred): inlining substitutes the argument expressions for the
+parameters textually, and requires those expressions to be side-effect free
+(the m68k path already has the machinery and the checks at :283-319). Keep the
+single-body-statement and no-locals rules for the first cut; a helper with
+local variables stays uninlined until those restrictions are relaxed later.
+
+Saving: about 8-10% of screen construction directly (two staged calls per cell in
+a redraw loop).
+
+Conditions: no recursion, no address-taken subroutines, and a size cap. Note
+that `TestCompilerOnExamples` asserts exact output sizes per example
+(`compiler/test/TestCompilerOnExamples.kt:43-51`), so inlining more code will
+shift those values; expect to update them and attribute each delta.
+
+Tests: inliner unit tests for 2- and 3-parameter subs on 6502, for a call site
+with a side-effecting argument (must not inline), and for the existing
+single-parameter paths (must not regress).
+
+Deferred: in the current examples only one subroutine would become newly
+eligible on 6502 (`examples/maze.p8:308 celladdr`, called 31 times), and none in
+the cx16 or c64 examples. The 8-10% saving is an unmeasured estimate that also
+requires relaxing the no-locals and direct-memory-write address rules for the
+plan's own `plot` helper, so the benefit from lifting only the parameter limit
+is smaller than the estimate.
+
+---
+
+## 4. Ordering and expected outcome
+
+Percentages are of the measured screen-construction cost in a representative
+workload: a roughly 5 KB C64 program that writes about 1,800 cells per screen
+build. Estimates assume the changes land as described; only the reference points
+are measured.
+
+| step | changes | expected effect | risk |
+|---|---|---|---|
+| 0 | today | 100% (reference) | - |
+| 1 | P5 | about 4% (deferred) | medium: calling convention |
+| 2 | P7a | about 20% (deferred) | medium: ZP budget |
+| 3 | P11 | about 8-10% (deferred) | medium: inliner rules |
+
+All remaining compiler proposals are deferred. The hand-rewritten equivalent
+measured 2.0x, so the estimates are in the right order of magnitude if they
+were ever reconsidered.
+
+---
+
+## 5. Verification method
+
+Cycle-exact, no instrumentation in the program, cheap enough to run per commit:
+
+1. Compile with the target, keeping the generated `.asm` and the label file
+   (`--vice-labels`).
+2. Start an emulator with the binary monitor enabled and CPU history of at least
+   one entry: `x64sc -autostart prog.prg -binarymonitor
+   -binarymonitoraddress ip4://127.0.0.1:PORT -monchislines 64`.
+3. Set stop checkpoints (command 0x12) on the routine to measure and on the
+   first routine executed after it.
+4. Resume, set up the state the fixture describes, read the clock, resume to the
+   second stop, read the clock again. The delta is the exact inclusive cycle
+   count, including nested calls and `rts`.
+5. To compare observable behaviour, dump the affected memory ranges at the
+   second stop (screen matrix and colour RAM for a C64 workload) and diff
+   against the reference build.
+
+The clock comes from the CPU history command (0x86, count 1), which returns the
+64-bit absolute CPU clock of the most recent instruction. Call counts come from
+hit counters on non-stopping checkpoints in the same run.
+
+Acceptance criteria per proposal:
+
+- observable memory (screen and colour RAM) byte-identical to the previous
+  build at the fixture's stop point;
+- no regression in the other fixtures of the workload (input handling, single
+  cell moves, collision checks, interval computation);
+- the generated `.asm` for a fixed source stays stable enough to diff;
+- `gradle build` passes, and any change to `TestCompilerOnExamples` expected
+  sizes is attributed (rebuild with the change reverted and diff the two
+  generated `.asm` files, as the project notes recommend).
+
+Additional requirement for P5, P7a and P11: they change calling conventions,
+optimiser behaviour, or add compiler-managed state, so they need the full test
+suite, not just this workload.
+
+---
+
+## 6. Risks, and open questions
+
+- **Store order and side effects.** Every proposal here is load elimination,
+  common subexpression elimination, or address strength reduction. None of them
+  reorders stores. Keep it that way: stores can target hardware registers whose
+  order matters, and there is no `volatile` qualifier to protect them. The
+  existing asm passes enforce this with `machine.isIOAddress` and
+  `looksLikeIOAddress`; new passes must use the same guards.
+- **Zero page pressure is the binding constraint for P7a.** 14 free bytes on C64
+  with `basicsafe`, only three 2-byte slots beyond scratch. Prefer one shared
+  reloadable cache slot over per-routine state, and fall back cleanly when the
+  pool is exhausted. Losing a promotion is expensive: moving two cursors from
+  zero page to BSS costs 12% on the measured workload.
+- **Two 6502 backends.** The experimental `-newcodegen` backend already has a
+  `storex` instruction that emits absolute indexed stores, but no register
+  allocation. Decide explicitly whether a proposal targets the default backend
+  (all of the above do) and whether the new backend gets the equivalent later.
+- **Size assertions.** `TestCompilerOnExamples` asserts exact output sizes.
+  Every peephole and every inlining change will shift them. This is expected;
+  attribute each delta rather than bulk-updating.
+
+---
+
+## 7. New6502 (IR-based 6502) backend: open correctness and quality items
+
+Status: the previously reported asmsub-address-in-static-initializer and `%jmptable` bugs are fixed
+(14.1, commit `630eb3bd4`): asmsub addresses in static initializer data are kept, and `%jmptable` is a
+first-class IR structure (`IRCodeChunk.isJumpTable`) that is excluded from SSA splitting, chunk joining
+and peephole rules and acts as a reachability root. Those notes and their reproduction steps are removed;
+see git history and `compiler/test/codegeneration/TestNewCodegenBugs.kt` for the record. The banked build
+size item below is still open and unconfirmed. `-newcodegen` remains opt-in and not production ready.
+
+This section collects the remaining defects and improvement work for the experimental IR-based 6502
+backend (`codeGenNew6502` + `codeGenIntermediate`). It is the counterpart of
+`ideas/m68k-better-codegen.md`, but for correctness and library support rather than register allocation.
+
+Main source: GitHub issue #260 ("feedback on --newcodegen", tallLeRoy, December 2026),
+https://github.com/irmen/prog8/issues/260, plus local reproduction on commit `d8f88198d`.
+The issue reported a banked cx16 Logo interpreter: a main program plus six RAM banks that pass
+subroutine addresses through a compile-time struct, and expose each bank through `%jmptable` at `$A000`.
+
+### 7.1 Banked build size and undefined internal symbols (unconfirmed)
+
+The issue reports a third failure mode for one bank: undefined symbols
+`p8s_set_start_int`, `p8s_set_start_float`, `p8s_set_next`, `p8s_copy_corner`,
+`p8_label_gen_128`/`129`, and "Program too long by $0b69" (2921 bytes over the
+bank limit while the classic build fits with 275 bytes to spare).
+
+This needs a reproducer to triage. Candidate causes, in order of likelihood:
+
+1. Same reachability family as the now-fixed static-initializer and `%jmptable`
+   bugs: bodies pruned while call sites (or `%jmptable` entries) survive, so
+   the assembler sees undefined symbols. The `p8_label_gen_*` names point at
+   compiler-generated loop/label chunks, which suggests the label renaming or
+   chunk joining dropped them. Re-test against a current build first, since
+   those reachability defects are fixed.
+2. Missing peephole coverage in the IR backend, so generated code is larger
+   than the classic backend's self-modifying-code tricks and lookup tables.
+   The issue's other bank compiled 60% smaller, so this may be program-specific.
+3. A bank-limit or `%option` interaction (`@bank`, `%address`, bank-specific
+   zeropage config) that the IR backend does not honor.
+
+Do not treat the 60% reduction as a general result until the banked build works.
+
+### 7.2 Guard rails and follow-ups
+
+- Add the library and banking examples to the newcodegen compile matrix
+  (`examples/c64/library`, `examples/cx16/dynamicbanking`) now that jump tables
+  and static-initializer addresses work.
+- Consider a `-newcodegen` documentation note listing known unsupported or
+  unverified features so users do not rediscover gaps through crashes.
+
+### 7.3 Open questions
+
+- Should `%output library` imply "every subroutine in every block is exported"
+  in the IR, matching the classic backend's practical behavior? Jump table
+  entries and address-taken symbols are now roots; a wider export contract would
+  remove another class of pruning surprises for library builds.
+- Does the bank size regression have a single cause, or is it the sum of
+  smaller missing optimizations? Needs the reporter's sources or `.p8ir` to
+  answer.
+
+Related existing entries:
+
+- `todo.rst`: `callfar`/`@bank` ROMable support in both 6502 backends, source
+  line tracking in the new backends, new6502 peephole/optimization work, and
+  m68k dead-code elimination via better IR reachability.
+
+---
+
+## Appendix A: measurements this document is based on
+
+Environment: Prog8 14.0-BETA3 (git b9fae182) at measurement time, 64tass
+1.60.3270M, PAL C64 under `x64sc` with the binary monitor.
+
+Workload: a roughly 5 KB C64 program using the general `@(BASE + offset)` shape
+for all screen writes. Screen construction for one full screen build costs about
+224,000 cycles in this build (the same source published at 216,821 cycles with
+the earlier compiler build; ratios matter, not absolutes).
+
+Distribution of that cost, measured per stage:
+
+| stage | share | work performed |
+|---|---:|---|
+| bulk clear | 40.2% | 1,000 cells, two arrays |
+| cell-by-cell redraw | 22.8% | 204 cells through a two-level helper chain |
+| frame drawing | 14.0% | 194 store-helper calls |
+| text drawing | 13.2% | 132 characters, one helper call each |
+| numeric conversion | 7.0% | 5 numbers, 10 digit positions each |
+| small auxiliary area | 2.7% | 28 store-helper calls |
+
+Supporting facts, all measured:
+
+- The store helper body is 107 to 112 cycles, of which 41 to 52 are the two
+  stores and about 25 are the row lookup and offset add.
+- The redraw path reaches the store helper through a second helper, so those
+  cells pay two staged calls.
+- Argument staging: two byte arguments use A and Y; three or more use one static
+  cell per argument at 8 cycles each.
+- Addressing-mode costs per store: 26 (constant base plus ZP word), 28 (BSS
+  word), 29 (byte index, with stack save), 10 (zero page cursor), 8 (zero page
+  cursor plus constant below 256), 11 (fixed-address array, 8-bit index), 5
+  (ideal absolute index).
+
+For reference only, not part of this plan: rewriting the *source* to use zero
+page cursors and fixed-address page arrays reaches about 110,000 cycles for the
+same screen, with byte-identical output. That is 2.0x, and it is the practical
+upper bound of what the proposals above are trying to achieve without any source
+change.
+
+
+

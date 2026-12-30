@@ -95,6 +95,47 @@ class TestVm: FunSpec( {
         vm.stepCount shouldBe code.instructions.size
     }
 
+    test("vm executes pointer-indexed indirect memory references") {
+        val program = IRProgram("test", IRSymbolTable(), getTestOptions(), VMTarget())
+        val block = IRBlock("testmain", false, IRBlock.Options(), Position.DUMMY)
+        val startSub = IRSubroutine("testmain.testsub", emptyList(), emptyList(), Position.DUMMY)
+        val code = IRCodeChunk(startSub.label, null)
+        val pointer = 2
+        val index = 3
+        val value = 4
+        code += IRInstructions.load(IRDataType.POINTER, pointer, 0x2000)
+        code += IRInstructions.load(IRDataType.WORD, index, 1)
+        code += IRInstructions.load(IRDataType.WORD, value, 0x1234)
+        code += IRInstructions.storeMemory(
+            Opcode.STOREI, IRDataType.WORD, value,
+            IRMemory.indirectIndexed(pointer, index, IRDataType.WORD, scale = 2, displacement = 4)
+        )
+        code += IRInstructions.storeZero(
+            Opcode.STOREZI, IRDataType.BYTE,
+            IRMemory.indirectIndexed(pointer, index, IRDataType.WORD, scale = 2)
+        )
+        code += IRInstructions.loadMemory(
+            Opcode.LOADI, IRDataType.WORD, 5,
+            IRMemory.indirectIndexed(pointer, index, IRDataType.WORD, scale = 2, displacement = 4)
+        )
+        code += IRInstructions.loadMemory(
+            Opcode.LOADIZ, IRDataType.BYTE, 6,
+            IRMemory.indirectIndexed(pointer, index, IRDataType.WORD, scale = 2, displacement = 4)
+        )
+        code += IRInstructions.returnVoid()
+        startSub += code
+        block += startSub
+        program.addBlock(block)
+
+        val vm = VirtualMachine(program)
+        vm.memory.setUB(0x2002u, 0xffu)
+        vm.run(false)
+        vm.memory.getUW(0x2006u) shouldBe 0x1234u   // 0x2000 + 1*2 + 4
+        vm.memory.getUB(0x2002u) shouldBe 0u        // 0x2000 + 1*2
+        vm.registers.getUW(5) shouldBe 0x1234u
+        vm.registers.getUW(6) shouldBe 0x34u
+    }
+
     test("vm loads label-valued array and struct initializers") {
         val target = VMTarget()
         val program = IRProgram("test", IRSymbolTable(), getTestOptions(), target)
@@ -311,6 +352,39 @@ class TestVm: FunSpec( {
 
         vm.registers.getUW(1) shouldBe 1234u
         vm.registers.getFloat(RegisterNum(3)) shouldBe 3.14
+    }
+
+    test("vm execution: LOADP_DEC/STOREP_DEC pre-decrement the pointer before the access") {
+        val program = IRProgram("test", IRSymbolTable(), getTestOptions(), VMTarget())
+        val block = IRBlock("main", false, IRBlock.Options(), Position.DUMMY)
+        val startSub = IRSubroutine("main.test", emptyList(), emptyList(), Position.DUMMY)
+        val code = IRCodeChunk(startSub.label, null)
+
+        code += IRInstructions.loadMemory(Opcode.LOADP_DEC, IRDataType.WORD, 1, IRMemory.direct(2000u))
+        code += IRInstructions.storeMemory(Opcode.STOREP_DEC, IRDataType.WORD, 2, IRMemory.direct(2000u))
+        code += IRInstructions.loadMemory(Opcode.LOADP_DEC, IRDataType.BYTE, 3, IRMemory.direct(2010u))
+        code += IRInstructions.storeMemory(Opcode.STOREP_DEC, IRDataType.BYTE, 4, IRMemory.direct(2010u))
+        code += IRInstructions.returnVoid()
+
+        startSub += code
+        block += startSub
+        program.addBlock(block)
+
+        val vm = VirtualMachine(program)
+        vm.memory.setSL(2000u, 3004)
+        vm.memory.setUW(3002u, 0x1234u)
+        vm.registers.setUW(2, 0x5678u)
+        vm.memory.setSL(2010u, 4008)
+        vm.memory.setUB(4007u, 0x9au)
+        vm.registers.setUB(4, 0xbcu)
+        vm.run(false)
+
+        vm.registers.getUW(1) shouldBe 0x1234u
+        vm.memory.getSL(2000u) shouldBe 3000
+        vm.memory.getUW(3000u) shouldBe 0x5678u
+        vm.registers.getUB(3) shouldBe 0x9au
+        vm.memory.getSL(2010u) shouldBe 4006
+        vm.memory.getUB(4006u) shouldBe 0xbcu
     }
 
     test("vm register usage: LOADX") {

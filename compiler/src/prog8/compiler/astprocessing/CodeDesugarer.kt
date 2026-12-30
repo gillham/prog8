@@ -8,7 +8,7 @@ import prog8.code.core.*
 import prog8.compiler.CallGraph
 
 
-internal class CodeDesugarer(val program: Program, private val target: ICompilationTarget, private val errors: IErrorReporter) : AstWalker() {
+internal class CodeDesugarer(val program: Program, private val target: ICompilationTarget, private val errors: IErrorReporter, private val newCodegen: Boolean = false) : AstWalker() {
     // Some more code shuffling to simplify the Ast that the codegenerator has to process.
     // Several changes have already been done by the StatementReorderer !
     // But the ones here are simpler and are repeated once again after all optimization steps
@@ -494,6 +494,13 @@ _after:
 
         val indexExpr = arrayIndexedExpression.indexer.indexExpr
         val arrayVar = arrayIndexedExpression.plainarrayvar!!.targetVarDecl()
+        if(arrayVar!=null && arrayVar.type==VarDeclType.MEMORY && target.cpu.is6502) {
+            if(parent is ArrayIndexedExpression && parent.nestedArray===arrayIndexedExpression)
+                return noModifications
+            val indexDt = indexExpr.inferType(program).getOrUndef()
+            if(indexDt.isWord || indexDt.isLong)
+                return lowerMemoryRegionWordIndex(arrayIndexedExpression, arrayVar, parent)
+        }
         // uword (16-bit), long (32-bit) or uquad (64-bit) variables can hold a pointer value and can be indexed as such
         val isPointerHolder = arrayVar!=null && arrayVar.datatype == target.pointerType
         if(arrayVar!=null && (isPointerHolder || arrayVar.datatype.isPointer)) {
@@ -607,6 +614,212 @@ _after:
 //            }
 //        }
         return noModifications
+    }
+
+    private fun isWordIndexedMemoryRegion(arrayIndexed: ArrayIndexedExpression): Boolean {
+        val arrayVar = arrayIndexed.plainarrayvar?.targetVarDecl() ?: return false
+        if(arrayVar.type!=VarDeclType.MEMORY || !target.cpu.is6502)
+            return false
+        val indexDt = arrayIndexed.indexer.indexExpr.inferType(program).getOrUndef()
+        return indexDt.isWord || indexDt.isLong
+    }
+
+    private fun lowerMemoryRegionWordIndex(arrayIndexedExpression: ArrayIndexedExpression, arrayVar: VarDecl, parent: Node): Iterable<AstModification> {
+        val pos = arrayIndexedExpression.position
+        val indexExpr = arrayIndexedExpression.indexer.indexExpr
+        val constIndex = indexExpr.constValue(program)?.number?.toInt()
+        val arraySize = arrayVar.arraysize?.constIndex()
+        if(constIndex != null && arraySize != null && constIndex !in 0..<arraySize)
+            return noModifications
+        val baseAddress = arrayVar.value?.constValue(program)?.number ?: return noModifications
+        if(baseAddress !in 0.0..65535.0)
+            return noModifications
+        val elementType = arrayVar.datatype.sub ?: return noModifications
+        val elementSize = target.memorySize(elementType)
+        val supportedElement = when(elementType) {
+            BaseDataType.UBYTE, BaseDataType.BYTE, BaseDataType.BOOL,
+            BaseDataType.UWORD, BaseDataType.WORD, BaseDataType.LONG, BaseDataType.FLOAT -> true
+            else -> false
+        }
+        // a region within 256 bytes has no valid index above 255; otherwise require an index provably below 256
+        val regionFitsByte = arraySize != null && arraySize * elementSize <= 256
+        val indexRange = possibleValueRange(indexExpr)
+        val scaledIndexFitsByte = indexRange != null && indexRange.first >= 0 &&
+                indexRange.last.toLong() * elementSize <= 255
+        if (supportedElement && (regionFitsByte || scaledIndexFitsByte)) {
+            val lowByteIndex: Expression = if (constIndex != null)
+                NumericLiteral(BaseDataType.UBYTE, constIndex.toDouble(), pos)
+            else
+                FunctionCallExpression(IdentifierReference(listOf("lsb"), pos), mutableListOf(indexExpr.copy()), pos)
+            return listOf(AstReplaceNode(indexExpr, lowByteIndex, arrayIndexedExpression.indexer))
+        }
+        val indexDt = indexExpr.inferType(program).getOrUndef()
+        val typedIndex: Expression = if(indexDt == target.pointerType)
+            indexExpr.copy()
+        else
+            TypecastExpression(indexExpr.copy(), target.pointerType, true, pos)
+        val scaledIndex: Expression = if(elementSize == 1)
+            typedIndex
+        else
+            BinaryExpression(typedIndex, "*", NumericLiteral(BaseDataType.UWORD, elementSize.toDouble(), pos), pos)
+        val address: Expression = if (constIndex != null) {
+            val absolute = baseAddress.toInt() + constIndex * elementSize
+            if (absolute in 0..65535)
+                NumericLiteral(BaseDataType.UWORD, absolute.toDouble(), pos)
+            else
+                BinaryExpression(NumericLiteral(BaseDataType.UWORD, baseAddress, pos), "+", scaledIndex, pos)
+        } else
+            BinaryExpression(NumericLiteral(BaseDataType.UWORD, baseAddress, pos), "+", scaledIndex, pos)
+        val isTarget = parent is AssignTarget
+        if(isTarget && parent.parent !is Assignment) {
+            errors.err("16-bit index on a memory-mapped array can only be assigned in a plain or augmented assignment", pos)
+            return noModifications
+        }
+
+        fun peekCall(name: String) = FunctionCallExpression(IdentifierReference(listOf(name), pos), mutableListOf(address.copy()), pos)
+
+        when(elementType) {
+            BaseDataType.UBYTE, BaseDataType.BYTE -> {
+                if(isTarget) {
+                    val memwrite = DirectMemoryWrite(address, pos)
+                    val newtarget = AssignTarget(null, null, memwrite, null, false, position = pos)
+                    return listOf(AstReplaceNode(parent, newtarget, parent.parent))
+                } else {
+                    val memread = DirectMemoryRead(address, pos)
+                    val replacement = if(elementType==BaseDataType.BYTE)
+                        TypecastExpression(memread, DataType.BYTE, true, memread.position)
+                    else
+                        memread
+                    return listOf(AstReplaceNode(arrayIndexedExpression, replacement, parent))
+                }
+            }
+            BaseDataType.BOOL, BaseDataType.UWORD, BaseDataType.WORD, BaseDataType.LONG, BaseDataType.FLOAT -> {
+                val [peekName, pokeName] = when(elementType) {
+                    BaseDataType.BOOL -> "peekbool" to "pokebool"
+                    BaseDataType.UWORD, BaseDataType.WORD -> "peekw" to "pokew"
+                    BaseDataType.LONG -> "peekl" to "pokel"
+                    BaseDataType.FLOAT -> "peekf" to "pokef"
+                }
+                if(isTarget) {
+                    val assignment = parent.parent as? Assignment ?: return noModifications
+                    val args = mutableListOf(address, assignment.value)
+                    val poke = FunctionCallStatement(IdentifierReference(listOf(pokeName), pos), args, false, pos)
+                    return listOf(AstReplaceNode(assignment, poke, assignment.parent))
+                } else {
+                    val peek = peekCall(peekName)
+                    val replacement = if(elementType==BaseDataType.WORD)
+                        TypecastExpression(peek, DataType.WORD, true, peek.position)
+                    else
+                        peek
+                    return listOf(AstReplaceNode(arrayIndexedExpression, replacement, parent))
+                }
+            }
+            else -> {
+                errors.err("memory region with 16-bit index does not support element type $elementType", pos)
+                return noModifications
+            }
+        }
+    }
+
+    private fun possibleValueRange(expr: Expression): IntRange? {
+        val cv = expr.constValue(program)
+        if (cv != null) {
+            val number = cv.number
+            if (cv.type.isInteger && number >= Int.MIN_VALUE && number <= Int.MAX_VALUE && number == number.toInt().toDouble())
+                return number.toInt()..number.toInt()
+            return null
+        }
+        return when (expr) {
+            is TypecastExpression -> typecastValueRange(expr)
+            is BinaryExpression -> binaryValueRange(expr)
+            else -> typeValueRange(expr.inferType(program).getOrUndef())
+        }
+    }
+
+    private fun typeValueRange(dt: DataType): IntRange? = when {
+        dt.isUnsignedByte -> 0..255
+        dt.isBool -> 0..1
+        dt.isUnsignedWord -> 0..65535
+        dt.isSignedByte -> -128..127
+        dt.isSignedWord -> -32768..32767
+        dt.isLong -> Int.MIN_VALUE..Int.MAX_VALUE
+        else -> null
+    }
+
+    private fun typecastValueRange(cast: TypecastExpression): IntRange? {
+        val inner = possibleValueRange(cast.expression) ?: return null
+        return when {
+            cast.type.isUnsignedByte -> 0..255
+            cast.type.isBool -> 0..1
+            cast.type.isUnsignedWord && inner.first >= 0 && inner.last <= 65535 -> inner
+            cast.type.isSignedWord && inner.first >= 0 && inner.last <= 32767 -> inner
+            cast.type.isLong && inner.first >= 0 -> inner
+            cast.type.isSignedByte && inner.first >= 0 && inner.last <= 127 -> inner
+            else -> null
+        }
+    }
+
+    private fun binaryValueRange(expr: BinaryExpression): IntRange? {
+        fun intConst(e: Expression): Int? {
+            val cv = e.constValue(program) ?: return null
+            if (!cv.type.isInteger) return null
+            val number = cv.number
+            if (number < Int.MIN_VALUE || number > Int.MAX_VALUE) return null
+            return number.toInt()
+        }
+        fun bounded(lo: Long, hi: Long): IntRange? =
+            if (lo <= hi && lo >= Int.MIN_VALUE && hi <= Int.MAX_VALUE) lo.toInt()..hi.toInt() else null
+
+        val left = possibleValueRange(expr.left)
+        val right = possibleValueRange(expr.right)
+        val leftConst = intConst(expr.left)
+        val rightConst = intConst(expr.right)
+        return when (expr.operator) {
+            "&" -> {
+                if (rightConst != null && rightConst in 0..255) 0..rightConst
+                else if (leftConst != null && leftConst in 0..255) 0..leftConst
+                else if (left != null && left.first >= 0 && left.last <= 255) 0..255
+                else if (right != null && right.first >= 0 && right.last <= 255) 0..255
+                else if (left != null && right != null && left.first >= 0 && right.first >= 0) {
+                    val hi = minOf(left.last, right.last)
+                    if (hi <= 255) 0..hi else null
+                } else null
+            }
+            "%" -> {
+                if (left != null && left.first >= 0) {
+                    val divisor = rightConst?.takeIf { it > 0 }
+                        ?: right?.takeIf { it.first > 0 }?.last
+                    if (divisor != null) {
+                        val hi = minOf(left.last, divisor - 1)
+                        if (hi in 0..255) 0..hi else null
+                    } else null
+                } else null
+            }
+            "+" -> if (left != null && right != null)
+                bounded(left.first.toLong() + right.first, left.last.toLong() + right.last) else null
+            "-" -> if (left != null && right != null)
+                bounded(left.first.toLong() - right.last, left.last.toLong() - right.first) else null
+            "*" -> if (left != null && right != null) {
+                val products = listOf(
+                    left.first.toLong() * right.first,
+                    left.first.toLong() * right.last,
+                    left.last.toLong() * right.first,
+                    left.last.toLong() * right.last
+                )
+                bounded(products.min(), products.max())
+            } else null
+            "/" -> if (left != null && right != null && left.first >= 0 && right.first > 0)
+                bounded((left.first / right.last).toLong(), (left.last / right.first).toLong()) else null
+            "<<" -> if (left != null && left.first >= 0 && rightConst != null && rightConst in 0..31) {
+                val factor = 1L shl rightConst
+                bounded(left.first.toLong() * factor, left.last.toLong() * factor)
+            } else null
+            ">>" -> if (left != null && left.first >= 0 && rightConst != null && rightConst in 0..31)
+                bounded(left.first.toLong() shr rightConst, left.last.toLong() shr rightConst) else null
+            "|", "^" -> if (left != null && right != null && left.first >= 0 && right.first >= 0 && left.last <= 255 && right.last <= 255)
+                0..255 else null
+            else -> typeValueRange(expr.inferType(program).getOrUndef())
+        }
     }
 
     override fun after(expr: BinaryExpression, parent: Node): Iterable<AstModification> {
@@ -999,6 +1212,16 @@ _after:
     }
 
     override fun after(deref: PtrDereference, parent: Node): Iterable<AstModification> {
+        // (a).(b^^) must be merged into (a.b)^^ before the raw-address rewrite below:
+        // that rewrite would otherwise replace (b^^) with @(b) and leave an invalid '.' expression behind.
+        val derefParent = deref.parent as? BinaryExpression
+        if (derefParent != null && derefParent.operator == "." && derefParent.left is IdentifierReference && derefParent.right === deref) {
+            // replace  (a) . (b^^)  by (a.b)^^
+            val name = (derefParent.left as IdentifierReference).nameInSource + deref.chain
+            val replacement = PtrDereference(name, deref.derefLast, deref.position)
+            return listOf(AstReplaceNode(derefParent, replacement, derefParent.parent))
+        }
+
         val isLHS = parent is AssignTarget
         val varDt = (deref.firstTarget() as? VarDecl)?.datatype
         val isAddressInteger = target.POINTER_MEM_SIZE > 2u && varDt==target.pointerType
@@ -1020,23 +1243,16 @@ _after:
         }
 
         val expr = deref.parent as? BinaryExpression
-        if (expr != null && expr.operator == ".") {
-            if (expr.left is IdentifierReference && expr.right === deref) {
-                // replace  (a) . (b^^)  by (a.b)^^
-                val name = (expr.left as IdentifierReference).nameInSource + deref.chain
-                val replacement = PtrDereference(name, deref.derefLast, deref.position)
-                return listOf(AstReplaceNode(expr, replacement, expr.parent))
-            } else if(expr.left===deref && expr.right is ArrayIndexedExpression) {
-                // replace  (a^^) . ( s[b] )  by  (a^^.s^^)[b]
-                val idx = expr.right as ArrayIndexedExpression
-                if(idx.plainarrayvar!=null) {
-                    val name = deref.chain + idx.plainarrayvar!!.nameInSource
-                    val ptrDeref = PtrDereference(name, false, deref.position)
-                    val indexer = ArrayIndexedExpression(null, null, ptrDeref, idx.indexer, idx.position)
-                    return listOf(AstReplaceNode(expr, indexer, expr.parent))
-                } else {
-                    TODO("convert ptr.p[idx]  ${idx.position}")
-                }
+        if (expr != null && expr.operator == "." && expr.left===deref && expr.right is ArrayIndexedExpression) {
+            // replace  (a^^) . ( s[b] )  by  (a^^.s^^)[b]
+            val idx = expr.right as ArrayIndexedExpression
+            if(idx.plainarrayvar!=null) {
+                val name = deref.chain + idx.plainarrayvar!!.nameInSource
+                val ptrDeref = PtrDereference(name, false, deref.position)
+                val indexer = ArrayIndexedExpression(null, null, ptrDeref, idx.indexer, idx.position)
+                return listOf(AstReplaceNode(expr, indexer, expr.parent))
+            } else {
+                TODO("convert ptr.p[idx]  ${idx.position}")
             }
         }
 
@@ -1102,6 +1318,11 @@ _after:
         }
 
         if(!(isArray || isString)) return noModifications
+        if(isArray && forLoop.iterable !is IdentifierReference && forLoop.iterable is PtrDereference) {
+            val desugared = desugarStructFieldArrayForLoop(forLoop, parent, forLoop.iterable as PtrDereference, isReverse)
+            if(desugared !== noModifications)
+                return desugared
+        }
         if(isReverse) {
             // Keep this in desugaring: backend support would duplicate descending
             // index handling for every array/string kind in every code generator,
@@ -1110,6 +1331,51 @@ _after:
         }
         // forward array/string with step 1 is handled by normal codegen, no desugaring
         return noModifications
+    }
+
+    private fun structFieldArrayLength(deref: PtrDereference): Int? {
+        val chain = deref.chain
+        if(chain.size < 2) return null
+        val first = deref.definingScope.lookup(listOf(chain.first())) as? VarDecl ?: return null
+        var dt = first.datatype
+        for(name in chain.drop(1).dropLast(1)) {
+            val struct = when {
+                dt.isPointer -> dt.subType as? StructDecl
+                dt.isStructInstance -> dt.subType as? StructDecl
+                else -> null
+            } ?: return null
+            val field = struct.fields.find { it.name == name } ?: return null
+            dt = field.type
+        }
+        val struct = when {
+            dt.isPointer -> dt.subType as? StructDecl
+            dt.isStructInstance -> dt.subType as? StructDecl
+            else -> null
+        } ?: return null
+        val field = struct.fields.find { it.name == chain.last() } ?: return null
+        return if(field.isArray) field.constSize() else null
+    }
+
+    private fun desugarStructFieldArrayForLoop(forLoop: ForLoop, parent: Node, iterableDeref: PtrDereference, reverse: Boolean): Iterable<AstModification> {
+        val len = structFieldArrayLength(iterableDeref) ?: return noModifications
+        if(len <= 0) return noModifications
+        val pos = forLoop.position
+        val uniq = "${pos.line}_${pos.startCol}"
+        val idxName = "field_idx_${forLoop.loopVar.nameInSource.last()}_$uniq"
+        val idxType = if(len <= 255) DataType.UBYTE else DataType.UWORD
+        val idxVar = VarDecl(VarDeclType.VAR, VarDeclOrigin.USERCODE, idxType, ZeropageWish.DONTCARE, SplitWish.DONTCARE, null, null, idxName, emptyList(), null, false, 0u, false, null, pos)
+        val idxRef = IdentifierReference(listOf(idxName), pos)
+        val idxTarget = AssignTarget(idxRef.copy(), null, null, null, false, position = pos)
+        val idxInit = Assignment(idxTarget.copy(), NumericLiteral.optimalInteger(if(reverse) len-1 else 0, pos), AssignmentOrigin.OPTIMIZER, pos)
+        val condition = BinaryExpression(idxRef.copy(), "<", NumericLiteral.optimalInteger(len, pos), pos)
+        val elementRead = ArrayIndexedExpression(null, null, iterableDeref.copy(), ArrayIndex(idxRef.copy(), pos), pos)
+        val elementAssign = Assignment(AssignTarget(forLoop.loopVar.copy(), null, null, null, false, position = pos), elementRead, AssignmentOrigin.OPTIMIZER, pos)
+        val idxUpdate = Assignment(idxTarget.copy(), BinaryExpression(idxRef.copy(), if(reverse) "-" else "+", NumericLiteral.optimalInteger(1, pos), pos), AssignmentOrigin.OPTIMIZER, pos)
+        val whileBody = AnonymousScope(mutableListOf<Statement>(elementAssign).apply { addAll(forLoop.body.statements) }.apply { add(idxUpdate) }, pos)
+        val whileLoop = WhileLoop(condition, whileBody, pos)
+        val replacement = AnonymousScope(mutableListOf<Statement>(idxVar, idxInit, whileLoop), pos)
+        replacement.linkParents(parent)
+        return listOf(AstReplaceNode(forLoop, replacement, parent))
     }
 
     private fun desugarLinkedForLoop(forLoop: ForLoop, parent: Node): Iterable<AstModification> {
@@ -1472,7 +1738,7 @@ _after:
                         return listOf(AstReplaceNode(assignment, newAssignment, assignment.parent))
                     }
 
-                    val (pokeFunc, valueCast) = pokeFunc(assignTarget.inferType(program).getOrUndef())
+                    val [pokeFunc, valueCast] = pokeFunc(assignTarget.inferType(program).getOrUndef())
                     val value = if(valueCast==null) assignment.value else TypecastExpression(assignment.value, valueCast, true, assignment.value.position)
                     val pokeCall = FunctionCallStatement(IdentifierReference(listOf(pokeFunc), assignment.position),
                         mutableListOf(address, value), false, assignment.position)
@@ -1518,8 +1784,8 @@ _after:
         if(parent !is AssignTarget && !deref.derefLast && deref.chain.last().second!=null) {
             // l1^^.s[i]: read through an indexed final field, in any expression context
             val addrElem = indexedFinalFieldAddress(deref) ?: return noModifications
-            val (address, elemDt) = addrElem
-            val (peekFunc, cast) = when {
+            val [address, elemDt] = addrElem
+            val [peekFunc, cast] = when {
                 elemDt.isBool -> "peekbool" to null
                 elemDt.isUnsignedByte -> "peek" to null
                 elemDt.isSignedByte -> "peek" to DataType.BYTE
@@ -1542,7 +1808,7 @@ _after:
 
             // z[i]^^ as a value -->  peekX(z[i])
             fun peekIndexedPointer(dt: DataType): Expression {
-                val (peekFunc, cast) =
+                val [peekFunc, cast] =
                     if(dt.isBool) "peekbool" to null
                     else if (dt.isUnsignedByte) "peek" to null
                     else if (dt.isSignedByte) "peek" to DataType.BYTE
@@ -1571,6 +1837,40 @@ _after:
                     }
                 }
             } else if(parent is BinaryExpression && parent.operator==".") {
+                if(parent.left === deref) {
+                    // (p[i]^^).field, (p[i]^^).field[j], (p[i]^^).field^^  -->  extend the dereference chain
+                    val chain = deref.chain.toMutableList()
+                    var lastDeref = false
+                    var node: Node = deref
+                    while(true) {
+                        val dot = node.parent as? BinaryExpression
+                        if(dot==null || dot.operator!="." || dot.left!==node) break
+                        when(val right = dot.right) {
+                            is IdentifierReference -> right.nameInSource.forEach { chain.add(it to null) }
+                            is ArrayIndexedExpression -> {
+                                val id = right.plainarrayvar
+                                if(id==null || right.nestedArray!=null || right.pointerderef!=null)
+                                    return noModifications
+                                val names = id.nameInSource
+                                names.dropLast(1).forEach { chain.add(it to null) }
+                                chain.add(names.last() to right.indexer)
+                            }
+                            is PtrDereference -> {
+                                right.chain.forEach { chain.add(it to null) }
+                                lastDeref = right.derefLast
+                            }
+                            else -> return noModifications
+                        }
+                        node = dot
+                    }
+                    val combined = ArrayIndexedPtrDereference(chain, lastDeref, parent.position)
+                    val outer = node.parent
+                    if(outer is AssignTarget && outer.dotExpression===node) {
+                        val newTarget = outer.copy(arrayIndexedDereference = combined, dotExpression = null)
+                        return listOf(AstReplaceNode(outer, newTarget, outer.parent))
+                    }
+                    return listOf(AstReplaceNode(node, combined, outer))
+                }
                 val left = parent.left as? IdentifierReference
                 val right = parent.right as? ArrayIndexedPtrDereference
                 if(left!=null && right!=null) {
@@ -1591,7 +1891,7 @@ _after:
                 val dt = deref.inferType(program).getOrUndef()
                 if(dt.isNumericOrBool) {
                     // if it's something else beside number (like, a struct instance) we don't support rewriting that...
-                    val (pokeFunc, cast) = pokeFunc(dt)
+                    val [pokeFunc, cast] = pokeFunc(dt)
                     val indexer = deref.chain.last().second!!
                     val identifier = IdentifierReference(deref.chain.map { it.first }, deref.position)
                     val indexed = ArrayIndexedExpression(identifier, null, null, indexer, deref.position)
@@ -1663,6 +1963,9 @@ _after:
             base = base.left
         }
         fields.reverse()
+        // a parenthesized indexed dereference base like (p[i]^^).field is folded by after(ArrayIndexedPtrDereference)
+        if (base is ArrayIndexedPtrDereference)
+            return noModifications
 
         // Evaluate the base expression exactly once into a temporary variable, so that the
         // base is desugared in its own normal assignment context and the address computation
@@ -1715,7 +2018,7 @@ _after:
         var address: Expression = if(useTmpVar) tmpIdent!!.copy() else baseValue
         var currentStruct: StructDecl = struct
         var fieldDt: DataType? = null
-        for((index, field) in fields.withIndex()) {
+        for([index, field] in fields.withIndex()) {
             val fieldName = field.nameInSource.joinToString(".")
             fieldDt = currentStruct.getFieldType(fieldName)
             if(fieldDt==null) {
@@ -2037,7 +2340,7 @@ _after:
                 val struct = elemDt.subType as StructDecl
                 val allremovals = mutableListOf<VarDecl>()
                 var changes = false
-                array.value.withIndex().forEach { (index, elt) ->
+                array.value.withIndex().forEach { [index, elt] ->
                     if(elt is ArrayLiteral) {
                         array.value[index] = convertArrayIntoStructInitializer(elt, struct, isStructPointerElem)
                         array.value[index].linkParents(array)
@@ -2090,8 +2393,33 @@ _after:
         val numCols = targetVarDecl.matrixNumCols ?: return null
         if(numCols.constValue(program)==null)
             return null    // not a constant (yet); AstChecker will report it
-        val rowTimesCols = BinaryExpression(nested.indexer.indexExpr.copy(), "*", numCols.copy(), expr.position)
-        val flatIndex = BinaryExpression(rowTimesCols, "+", expr.indexer.indexExpr.copy(), expr.position)
+        val innerIndex = nested.indexer.indexExpr
+        val outerIndex = expr.indexer.indexExpr
+        val totalElements = targetVarDecl.arraysize?.constIndex()
+        val widenIndex = targetVarDecl.type==VarDeclType.MEMORY && target.cpu.is6502 && totalElements!=null &&
+                totalElements.toLong() * (targetVarDecl.datatype.sub?.let { target.memorySize(it) } ?: 1) > 256
+
+        // Calculate: row * numCols + col
+        val flatIndex: Expression = if(widenIndex) {
+            val innerConst = innerIndex.constValue(program)?.number
+            val outerConst = outerIndex.constValue(program)?.number
+            val colsConst = numCols.constValue(program)?.number
+            val constantFlat = if(innerConst!=null && outerConst!=null && colsConst!=null)
+                (innerConst.toLong() * colsConst.toLong() + outerConst.toLong()).takeIf { it in 0..65535 }
+            else
+                null
+            if(constantFlat != null)
+                NumericLiteral(BaseDataType.UWORD, constantFlat.toDouble(), expr.position)
+            else {
+                val rowTimesCols = BinaryExpression(TypecastExpression(innerIndex.copy(), DataType.UWORD, true, innerIndex.position),
+                    "*", numCols.copy(), expr.position)
+                BinaryExpression(rowTimesCols, "+", TypecastExpression(outerIndex.copy(), DataType.UWORD, true, outerIndex.position),
+                    expr.position)
+            }
+        } else {
+            val rowTimesCols = BinaryExpression(innerIndex.copy(), "*", numCols.copy(), expr.position)
+            BinaryExpression(rowTimesCols, "+", outerIndex.copy(), expr.position)
+        }
         val flat = ArrayIndexedExpression(
             nested.plainarrayvar?.copy(),
             null,
@@ -2124,55 +2452,145 @@ _after:
     }
 
     override fun after(swap: Swap, parent: Node): Iterable<AstModification> {
+        if(listOf(swap.t1, swap.t2).any { it.arrayindexed?.let { arr -> isWordIndexedMemoryRegion(arr) } == true }) {
+            errors.err("swap() on a memory-mapped array element with a 16-bit index is not supported", swap.position)
+            return noModifications
+        }
         val dt1 = swap.t1.inferType(program)
         val dt2 = swap.t2.inferType(program)
-        if (!dt1.isStructInstance || !dt2.isStructInstance || dt1 != dt2)
-            return noModifications
+        if (dt1.isStructInstance && dt2.isStructInstance && dt1 == dt2) {
+            errors.info("swap() on struct instances copies the whole struct value (including float fields through the floating-point accumulator), which is much larger and slower than swapping pointer entries. Consider using typed pointers (^^T) and swapping those instead.", swap.position)
 
-        errors.info("swap() on struct instances copies the whole struct value (including float fields through the floating-point accumulator), which is much larger and slower than swapping pointer entries. Consider using typed pointers (^^T) and swapping those instead.", swap.position)
+            val structSize = program.target.memorySize(dt1.getOrUndef(), null)
+            val sizeNum = NumericLiteral.optimalInteger(structSize, swap.position)
 
-        val structSize = program.target.memorySize(dt1.getOrUndef(), null)
-        val sizeNum = NumericLiteral.optimalInteger(structSize, swap.position)
-
-        fun addrOf(target: AssignTarget): Expression = when {
-            target.identifier != null ->
-                AddressOf(target.identifier!!.copy(), null, null, false, true, target.position)
-            target.arrayindexed?.plainarrayvar != null ->
-                AddressOf(target.arrayindexed!!.plainarrayvar!!.copy(),
-                    target.arrayindexed!!.indexer.copy(), null, false, true, target.position)
-            else -> {
-                errors.err("cannot take address of swap operand", target.position)
-                AddressOf(IdentifierReference(listOf("_dummy"), target.position), null, null, false, true, target.position)
+            fun addrOf(target: AssignTarget): Expression = when {
+                target.identifier != null ->
+                    AddressOf(target.identifier!!.copy(), null, null, false, true, target.position)
+                target.arrayindexed?.plainarrayvar != null ->
+                    AddressOf(target.arrayindexed!!.plainarrayvar!!.copy(),
+                        target.arrayindexed!!.indexer.copy(), null, false, true, target.position)
+                else -> {
+                    errors.err("cannot take address of swap operand", target.position)
+                    AddressOf(IdentifierReference(listOf("_dummy"), target.position), null, null, false, true, target.position)
+                }
             }
+
+            val addr1 = addrOf(swap.t1)
+            val addr2 = addrOf(swap.t2)
+            val tmpName = swapTempName(swap)
+            val addrTmp = AddressOf(IdentifierReference(listOf(tmpName), swap.position), null, null, false, true, swap.position)
+
+            val tmpDecl = VarDecl(
+                VarDeclType.VAR, VarDeclOrigin.USERCODE, dt1.getOrUndef(), ZeropageWish.DONTCARE, SplitWish.DONTCARE,
+                null, null, tmpName, emptyList(), null, false, 0u, false, null, swap.position)
+
+            val memcopy = { src: Expression, dst: Expression ->
+                FunctionCallStatement(
+                    IdentifierReference(listOf("sys", "memcopy"), swap.position),
+                    mutableListOf(src.copy(), dst.copy(), sizeNum.copy()),
+                    false, swap.position)
+            }
+
+            val scope = AnonymousScope(mutableListOf(
+                memcopy(addr2, addrTmp),
+                memcopy(addr1, addr2),
+                memcopy(addrTmp, addr1),
+            ), swap.position)
+
+            // a variable declaration can't stay in a nested scope such as the body of a loop
+            return listOf(
+                AstInsert.first(swap.definingSubroutine!!, tmpDecl),
+                AstReplaceNode(swap, scope, parent)
+            )
         }
 
-        val addr1 = addrOf(swap.t1)
-        val addr2 = addrOf(swap.t2)
-        val tmpName = "prog8_swaptmp_${swapTmpCounter++}"
-        val addrTmp = AddressOf(IdentifierReference(listOf(tmpName), swap.position), null, null, false, true, swap.position)
-
-        val tmpDecl = VarDecl(
-            VarDeclType.VAR, VarDeclOrigin.USERCODE, dt1.getOrUndef(), ZeropageWish.DONTCARE, SplitWish.DONTCARE,
-            null, null, tmpName, emptyList(), null, false, 0u, false, null, swap.position)
-
-        val memcopy = { src: Expression, dst: Expression ->
-            FunctionCallStatement(
-                IdentifierReference(listOf("sys", "memcopy"), swap.position),
-                mutableListOf(src.copy(), dst.copy(), sizeNum.copy()),
-                false, swap.position)
+        val needsTemp = listOf(swap.t1, swap.t2).any {
+            it.memoryAddress != null || it.pointerDereference != null ||
+                it.arrayIndexedDereference != null || it.dotExpression != null ||
+                it.arrayindexed?.pointerderef != null
+        } || classic6502SwapNeedsTemp(swap, dt1)
+        if(needsTemp && dt1.isKnown && dt2.isKnown && dt1 == dt2) {
+            val dt = dt1.getOrUndef()
+            if(!(dt.isNumericOrBool || dt.isPointer))
+                return noModifications
+            val pos = swap.position
+            val tmpName = swapTempName(swap)
+            val tmpDecl = VarDecl(
+                VarDeclType.VAR, VarDeclOrigin.USERCODE, dt, ZeropageWish.DONTCARE, SplitWish.DONTCARE,
+                null, null, tmpName, emptyList(), null, false, 0u, false, null, pos)
+            val tmpTarget = AssignTarget(IdentifierReference(listOf(tmpName), pos), null, null, null, false, position = pos)
+            val tmpValue = IdentifierReference(listOf(tmpName), pos)
+            val saveFirst = Assignment(tmpTarget, swap.t1.toExpression(), AssignmentOrigin.OPTIMIZER, pos)
+            val moveSecond = Assignment(swap.t1.copy(), swap.t2.toExpression(), AssignmentOrigin.OPTIMIZER, pos)
+            val restoreFirst = Assignment(swap.t2.copy(), tmpValue, AssignmentOrigin.OPTIMIZER, pos)
+            // t1's target is overwritten in moveSecond, so t2's target must not depend on t1's
+            // value being evaluated afterwards (e.g. swap(p.x, parr[p.x]) would re-read p.x
+            // after it changed and store to the wrong element).
+            val scope = AnonymousScope(mutableListOf<Statement>(saveFirst, moveSecond, restoreFirst), pos)
+            scope.linkParents(parent)
+            return listOf(
+                AstInsert.first(swap.definingSubroutine!!, tmpDecl),
+                AstReplaceNode(swap, scope, parent)
+            )
         }
-
-        val scope = AnonymousScope(mutableListOf(
-            memcopy(addr2, addrTmp),
-            memcopy(addr1, addr2),
-            memcopy(addrTmp, addr1),
-        ), swap.position)
-
-        // a variable declaration can't stay in a nested scope such as the body of a loop
-        return listOf(
-            AstInsert.first(swap.definingSubroutine!!, tmpDecl),
-            AstReplaceNode(swap, scope, parent)
-        )
+        return noModifications
     }
 
+    // the desugarer runs more than once, each time with a new counter
+    private fun swapTempName(swap: Swap): String {
+        val sub = swap.definingSubroutine!!
+        while(true) {
+            val name = "prog8_swaptmp_${swapTmpCounter++}"
+            if(sub.lookup(listOf(name))==null)
+                return name
+        }
+    }
+
+    // The classic 6502 swap code generator only supports swaps of two identifiers, or of two array elements
+    // when both indices are simple or both are simple offset indexers. Other shapes hit TODO there, so let
+    // the temporary-variable lowering handle them.
+    private fun classic6502SwapNeedsTemp(swap: Swap, dt: InferredTypes.InferredType): Boolean {
+        if(!(target.cpu.is6502 && !newCodegen))
+            return false
+        val t1 = swap.t1
+        val t2 = swap.t2
+        if(t1.identifier != null && t2.identifier != null)
+            return false
+        val a1 = t1.arrayindexed
+        val a2 = t2.arrayindexed
+        if(a1 == null || a2 == null)
+            return true
+        if(a1.pointerderef != null || a2.pointerderef != null)
+            return false
+        if(a1.nestedArray != null || a2.nestedArray != null)
+            return true
+        val decl1 = a1.plainarrayvar?.targetVarDecl()
+        val decl2 = a2.plainarrayvar?.targetVarDecl()
+        if(decl1 == null || decl2 == null)
+            return true
+        if(!decl1.datatype.isArray || !decl2.datatype.isArray)
+            return true
+        if(!(a1.isSimple && a2.isSimple)
+            && (simpleOffsetIndexer(a1) == null || simpleOffsetIndexer(a2) == null))
+            return true
+        if(dt.isKnown) {
+            val swapDt = dt.getOrUndef()
+            if((swapDt.isWord || swapDt.isPointer)
+                && decl1.datatype.isSplitWordArray(target) != decl2.datatype.isSplitWordArray(target))
+                return true
+        }
+        return false
+    }
+
+    private fun simpleOffsetIndexer(indexer: ArrayIndexedExpression): Triple<IdentifierReference, Char, Int>? {
+        val expr = indexer.indexer.indexExpr as? BinaryExpression
+        if(expr != null && (expr.operator == "+" || expr.operator == "-")) {
+            val identifier = expr.left as? IdentifierReference ?: return null
+            val offset = expr.right as? NumericLiteral ?: return null
+            return Triple(identifier, expr.operator.first(), offset.number.toInt())
+        }
+        val identifier = indexer.indexer.indexExpr as? IdentifierReference
+        return if(identifier != null) Triple(identifier, '+', 0) else null
+    }
 }

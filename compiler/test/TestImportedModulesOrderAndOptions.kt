@@ -48,6 +48,7 @@ main {
                 "textio",
                 "syslib",
                 "shared_sys_functions",
+                "shared_endian_helpers",
                 "conv",
                 "shared_cbm_textio_functions",
                 "floats",
@@ -109,7 +110,7 @@ main {
                 listOf(
                     INTERNED_STRINGS_MODULENAME,
                     filenameBase,
-                    "textio", "syslib", "shared_sys_functions", "conv", "shared_cbm_textio_functions", "floats", "shared_floats_functions", "prog8_math", "prog8_lib"
+                    "textio", "syslib", "shared_sys_functions", "shared_endian_helpers", "conv", "shared_cbm_textio_functions", "floats", "shared_floats_functions", "prog8_math", "prog8_lib"
                 )
         }
         options.floats shouldBe true
@@ -126,7 +127,7 @@ main {
 
 txt {
     %option merge
-    sub println(uword string) {
+    sub println(str string) {
         txt.print(string)
         txt.nl()
     }

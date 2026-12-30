@@ -242,7 +242,7 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
 
     // Handle IR symbol references that may have LSB (<) or MSB (>) byte-selector prefix
     fun asmSymbolRef(name: String): String {
-        val (prefix, rest) = when {
+        val [prefix, rest] = when {
             name.startsWith('<') -> "<" to name.drop(1)
             name.startsWith('>') -> ">" to name.drop(1)
             else -> "" to name
@@ -595,7 +595,7 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
                         }
                         v.dt.isFloat -> {
                             val bytes = target.getFloatAsmBytes(init.value)
-                            for ((i, b) in bytes.split(",").withIndex()) {
+                            for ([i, b] in bytes.split(",").withIndex()) {
                                 emitLine("lda  #$b")
                                 emitLine("sta  ${label}+$i")
                             }
@@ -888,6 +888,7 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
             Opcode.LOADIZ, Opcode.LOADIS, Opcode.LOADIZL, Opcode.LOADISL,
             Opcode.STOREM, Opcode.STOREX, Opcode.STOREZM, Opcode.STOREZI, Opcode.STOREIM, Opcode.STOREZX, Opcode.STOREHR, Opcode.STOREI,
             Opcode.LOADP_INC, Opcode.STOREP_INC,
+            Opcode.LOADP_DEC, Opcode.STOREP_DEC,
             Opcode.LOADHFACZERO, Opcode.LOADHFACONE,
             Opcode.STOREHFACZERO, Opcode.STOREHFACONE -> translateLoadStore(insn, nextInstruction)
 
@@ -1014,6 +1015,14 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
 
     // === data section ===
 
+    // Explicitly aligned items are grouped last in ascending order, so each align
+    // directive pads once per class instead of once per variable (the same grouping
+    // rule as emitBssVars, minus its name re-sort).
+    private fun alignedVarsLast(vars: List<IRStStaticVariable>): List<IRStStaticVariable> {
+        val [notAligned, aligned] = vars.partition { it.align <= 1u }
+        return notAligned + aligned.sortedBy { it.align }
+    }
+
     private fun emitDataSection() {
         emitStructDefs()
         emitRaw("")
@@ -1026,23 +1035,21 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
             // Group by scope prefix and wrap non-block scopes in .block/.bend
             // (so dots in labels are properly resolvable from inside .proc blocks)
             val blockLabels = program.blocks.map { it.label }.toSet()
-            var currentScope: String? = null
+            val varsByScope = LinkedHashMap<String?, MutableList<IRStStaticVariable>>()
             for (v in initdVars) {
-                val scope = v.name.substringBefore('.', "")
-                if (scope.isNotEmpty() && scope != v.name) {
-                    val scopeBlock = blockLabels.firstOrNull { it == scope || it.endsWith(".$scope") }
-                    if (scopeBlock == null) {
-                        if (currentScope != scope) {
-                            if (currentScope != null) emitRaw("    .bend")
-                            emitRaw("$scope .block")
-                            currentScope = scope
-                        }
-                    }
-                }
-                emitAlign(v.align)
-                emitInitializedVariable(v)
+                val scopeName = v.name.substringBefore('.', "")
+                val wrapperScope = if (scopeName.isNotEmpty() && scopeName != v.name &&
+                    blockLabels.none { it == scopeName || it.endsWith(".$scopeName") }) scopeName else null
+                varsByScope.getOrPut(wrapperScope) { mutableListOf() } += v
             }
-            if (currentScope != null) emitRaw("    .bend")
+            for ((scope, vars) in varsByScope) {
+                if (scope != null) emitRaw("$scope .block")
+                for (v in alignedVarsLast(vars)) {
+                    emitAlign(v.align)
+                    emitInitializedVariable(v)
+                }
+                if (scope != null) emitRaw("    .bend")
+            }
             emitRaw("")
         }
 
@@ -1065,7 +1072,7 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
         // struct instances without init values -> BSS (zeroed at startup)
         val allInstances = program.st.allStructInstances().toList()
         val inlineArrayInstanceNames = program.st.inlineStructArrayInstanceNames()
-        val (instancesNoInit, instancesWithInit) = allInstances.partition {
+        val [instancesNoInit, instancesWithInit] = allInstances.partition {
             val def = program.st.lookup(it.structName) as IRStStructDef
             it.values.isEmpty() || def.isUnion
         }
@@ -1112,12 +1119,21 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
                         BaseDataType.LONG -> emitLine("    .dint  ${fv.value.toLong()}")
                         BaseDataType.BYTE -> emitLine("    .char  ${fv.value.toInt()}")
                         BaseDataType.UBYTE, BaseDataType.BOOL -> emitLine("    .byte  ${fv.value.toInt()}")
-                        BaseDataType.UWORD, BaseDataType.WORD, BaseDataType.STR, BaseDataType.POINTER -> emitLine("    .word  ${fv.value.toInt()}")
+                        BaseDataType.WORD -> emitLine("    .sint  ${fv.value.toInt()}")
+                        BaseDataType.UWORD, BaseDataType.STR, BaseDataType.POINTER -> emitLine("    .word  ${fv.value.toInt()}")
                         else -> error("unsupported datatype for struct instance field value: ${fieldValue.dt}")
                     }
                 }
                 is IRStSymbolicReference.Symbol -> {
-                    emitLine("    .word  ${asmSymbolRef(fv.name)}")
+                    // an address reference; the field type decides the width, a long field must not
+                    // be emitted as a 2-byte .word or every field after it shifts
+                    when (fieldValue.dt) {
+                        BaseDataType.LONG -> emitLine("    .dword  ${asmSymbolRef(fv.name)}")
+                        BaseDataType.BYTE -> emitLine("    .char  ${asmSymbolRef(fv.name)}")
+                        BaseDataType.UBYTE, BaseDataType.BOOL -> emitLine("    .byte  ${asmSymbolRef(fv.name)}")
+                        BaseDataType.WORD -> emitLine("    .sint  ${asmSymbolRef(fv.name)}")
+                        else -> emitLine("    .word  ${asmSymbolRef(fv.name)}")
+                    }
                 }
                 is IRStSymbolicReference.BoolValue -> {
                     val v = if (fv.value) 1 else 0
@@ -1284,9 +1300,11 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
                     else -> 0
                 }
                 val directive = when {
+                    dt.isSignedByte -> ".char"
                     dt.isByteOrBool -> ".byte"
+                    dt.isSignedWord -> ".sint"
                     dt.isWord || dt.isPointer -> ".word"
-                    dt.isLong -> ".long"
+                    dt.isLong -> ".dint"
                     else -> TODO("unexpected dt for var: $dt  ${v.name}")
                 }
                 emitRaw("$label  $directive $value")
@@ -1306,7 +1324,7 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
         if (zpVars.isEmpty()) return
 
         emitRaw("; zeropage variables")
-        for ((scopedName, alloc) in zpVars) {
+        for ([scopedName, alloc] in zpVars) {
             if (scopedName.startsWith("cx16.r")) continue
             val label = fixNameSymbols(scopedName)
             if (alloc.dt.isSplitWordArray(target)) {
@@ -1381,29 +1399,10 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
     }
 
     private fun emitBssVars(vars: List<IRStStaticVariable>) {
-        // BSS_NOCLEAR: dirty variables first, then the register file.
-        // Both go into the same .section/.send block so the regfile label
-        // sits AFTER the dirty vars and the regfile data starts cleanly.
-        // TODO: replace the register file with proper register allocation
-        // so that frequently-used virtual registers are mapped to real CPU
-        // registers instead of always spilling to memory.
-        val (dirty, clean) = vars.partition { it.dirty }
-        if (dirty.isNotEmpty() || regFileLayout.totalSize > 0) {
+        if (regFileLayout.totalSize > 0 || fpRegFileTotalSize > 0) {
             emitRaw("    .section BSS_NOCLEAR")
-            if (dirty.isNotEmpty()) {
-                emitRaw("; dirty variables (not cleared at subroutine entry)")
-                for (v in dirty) {
-                    emitAlign(v.align)
-                    emitUninitializedVariable(v)
-                }
-            }
-            // Virtual register file label and data must be inside the same
-            // section so the label resolves to the start of the regfile data,
-            // not to the start of the section (which would overlap with the
-            // dirty variables above and corrupt them).
             emitLabel(REGFILE_LABEL)
             emitLine(".fill  ${regFileLayout.totalSize}")
-            // FP register file (separate from integer regs, same size per register)
             if (fpRegFileTotalSize > 0) {
                 emitLabel(FP_REGFILE_LABEL)
                 emitLine(".fill  $fpRegFileTotalSize")
@@ -1412,9 +1411,13 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
             emitRaw("")
         }
 
-        if (clean.isNotEmpty()) {
+        if (vars.isNotEmpty()) {
             emitRaw("    .section BSS")
-            for (v in clean) {
+            // User variables including @dirty must be in BSS so program_startup_clear_bss zeroes them once.
+            val [notAligned, aligned] = vars.partition { it.align <= 1u }
+            val ordered = notAligned.sortedBy { it.name } +
+                aligned.sortedWith(compareBy<IRStStaticVariable> { it.align }.thenBy { it.name })
+            for (v in ordered) {
                 emitAlign(v.align)
                 emitUninitializedVariable(v)
             }
@@ -1432,29 +1435,21 @@ internal class AsmGen(val program: IRProgram, private val target: ICompilationTa
         val label = fixNameSymbols(v.name)
         val dt = v.dt
 
-        val (directive, count) = when {
+        when {
             dt.isSplitWordArray(target) -> {
                 // two separate byte arrays: _lsb and _msb
                 val numElements = v.length?.toInt() ?: 1
                 emitLine("${label}_lsb  .fill  $numElements")
                 emitLine("${label}_msb  .fill  $numElements")
-                return
             }
-            dt.isBool || dt.isUnsignedByte -> ".byte" to 1
-            dt.isSignedByte -> ".char" to 1
-            dt.isUnsignedWord || dt.isPointer -> ".word" to 1
-            dt.isSignedWord -> ".sint" to 1
-            dt.isLong -> ".dint" to 1
-            dt.isFloat -> ".fill" to target.FLOAT_MEM_SIZE.toInt()
-            dt.isString -> ".fill" to (v.length ?: 1u).toInt()
-            dt.isArray -> ".fill" to target.memorySize(dt, (v.length ?: 1u).toInt())
-            else -> ".byte" to 1
-        }
-
-        if (directive == ".fill") {
-            emitRaw("$label  .fill  $count")
-        } else {
-            emitRaw("$label  $directive  ?")
+            dt.isBool || dt.isUnsignedByte -> emitRaw("$label  .byte  ?")
+            dt.isSignedByte -> emitRaw("$label  .char  ?")
+            dt.isUnsignedWord || dt.isPointer -> emitRaw("$label  .word  ?")
+            dt.isSignedWord -> emitRaw("$label  .sint  ?")
+            dt.isLong -> emitRaw("$label  .dint  ?")
+            dt.isFloat -> emitRaw("$label  .fill  ${target.FLOAT_MEM_SIZE.toInt()}")
+            dt.isArray || dt.isString -> emitRaw("$label  .fill  ${target.memorySize(dt, v.length?.toInt())}")
+            else -> error("unsupported variable type $dt for ${v.name}")
         }
     }
 

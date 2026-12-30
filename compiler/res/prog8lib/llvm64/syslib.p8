@@ -2,6 +2,7 @@
 ; Note: pointer (a uquad here) and str variables hold 8-byte addresses, so %ir code loads them as .p and never as .l
 
 %option ignore_unused
+%import shared_llvm_endian_helpers
 
 sys {
     ; ------- lowlevel system routines --------

@@ -154,6 +154,9 @@ class IRFileWriter(private val irProgram: IRProgram, outfileOverride: Path?) {
                             xml.writeAttribute("INCOMING", child.incomingSize.toString())
                         if (child.frameVregSlots.isNotEmpty())
                             xml.writeAttribute("VREGSLOTS", child.frameVregSlots.entries.joinToString(",") { "${it.key}:${it.value}" })
+                        val hints = explicitAllocationHints(child)
+                        if (hints.isNotEmpty())
+                            xml.writeAttribute("VREGHINTS", hints.joinToString(","))
                         if (child.noframe)
                             xml.writeAttribute("NOFRAME", "true")
                         if (child.framePointerOmitted)
@@ -228,6 +231,26 @@ class IRFileWriter(private val irProgram: IRProgram, outfileOverride: Path?) {
         xml.writeEndElement()
         xml.writeEndElement()
         xml.writeCharacters("\n")
+    }
+
+    // the m68k register allocator reads these per virtual register; an older reader ignores the attribute
+    private fun explicitAllocationHints(sub: IRSubroutine): List<String> {
+        val hints = sortedMapOf<Int, String>()
+        val floatHints = sortedMapOf<Int, String>()
+        sub.forEachChunk { chunk ->
+            for (ins in chunk.instructions) {
+                for (op in listOfNotNull(ins.dest, ins.destB, ins.srcA, ins.srcB)) {
+                    val code = when (op.allocationHint) {
+                        AllocationHint.PREFER_ADDRESS -> "A"
+                        AllocationHint.MUST_SPILL -> "S"
+                        else -> continue
+                    }
+                    val map = if (op.isFloat) floatHints else hints
+                    if (map[op.registerNumber] != "S") map[op.registerNumber] = code
+                }
+            }
+        }
+        return hints.map { "r${it.key}:${it.value}" } + floatHints.map { "fr${it.key}:${it.value}" }
     }
 
     private fun writeLoopChunk(loop: IRLoopChunk) {

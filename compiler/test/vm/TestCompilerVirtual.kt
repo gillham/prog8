@@ -105,7 +105,7 @@ main {
             return "result"
         }
         
-        uword result = testsub("arg")
+        pointer result = testsub("arg")
     }
 }
 
@@ -403,6 +403,20 @@ main {
         VmRunner().runProgram(irSrc, false)
     }
 
+    test("invalid IR code in an %ir block reports a clean error instead of crashing") {
+        val src = """
+main {
+  sub start() {
+    %ir {{
+        ld x, 1
+    }}
+  }
+}"""
+        val errors = ErrorReporterForTests()
+        compileText(VMTarget(), false, src, outputDir, errors = errors, writeAssembly = true) shouldBe null
+        errors.errors.single() shouldContain "invalid IR code in %ir block: invalid IR instruction: ld"
+    }
+
     test("addresses from labels/subroutines are loaded as artificial label addresses") {
         val src = """
 main {
@@ -671,7 +685,7 @@ main {
         withClue("branch instructions found") {
             branches.size shouldBeGreaterThan 0
         }
-        branches.forEach { (idx, branch) ->
+        branches.forEach { [idx, branch] ->
             val before = instructions[idx - 1]
             withClue("instruction before $branch") {
                 val testedByCmp = before.opcode == Opcode.CMP
@@ -742,6 +756,25 @@ main {
         }
     }
 
+    test("repeat 1 executes its body with optimizations disabled") {
+        val src="""
+main {
+    sub start() {
+        cx16.r0 = 0
+        repeat 1 {
+            cx16.r0++
+        }
+    }
+}"""
+        for (optimize in listOf(false, true)) {
+            val result = compileText(VMTarget(), optimize, src, outputDir, writeAssembly = true)!!
+            val virtfile = result.compilationOptions.outputDir.resolve(result.compilerAst.name + ".p8ir")
+            VmRunner().runAndTestProgram(virtfile.readText()) { vm ->
+                vm.memory.getUW(0xff0000u) shouldBe 1u
+            }
+        }
+    }
+
     test("repeat counts (const)") {
         val src="""
 main {
@@ -782,6 +815,23 @@ main {
         val virtfile = result.compilationOptions.outputDir.resolve(result.compilerAst.name + ".p8ir")
         VmRunner().runAndTestProgram(virtfile.readText()) { vm ->
             vm.memory.getUW(0xff0000u) shouldBe 3837u      // $ff0000 = cx16.r0
+        }
+    }
+
+    test("repeat counts above 65536 (const)") {
+        val src="""
+main {
+    sub start() {
+        cx16.r0 = 0
+        repeat 65537 {
+            cx16.r0++
+        }
+    }
+}"""
+        val result = compileText(VMTarget(), false, src, outputDir, writeAssembly = true)!!
+        val virtfile = result.compilationOptions.outputDir.resolve(result.compilerAst.name + ".p8ir")
+        VmRunner().runAndTestProgram(virtfile.readText()) { vm ->
+            vm.memory.getUW(0xff0000u) shouldBe 1u      // wraps after 65537 increments
         }
     }
 

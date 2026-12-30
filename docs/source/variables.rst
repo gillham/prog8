@@ -395,6 +395,8 @@ which is the PETSCII value for that character. You can prefix it with the desire
 *Endianness:* on the 6502-family targets all integers are stored in *little endian* byte order: the Least Significant Byte first and the Most Significant Byte last.
 The m68k targets (amiga500, amiga1200, qemu68k) are the exception: the 68000/68020 CPUs are *big endian*, so there integers
 (and pointers, which are wider on those targets - see :ref:`pointer_size`) are stored Most Significant Byte first.
+When a file format or protocol dictates a byte order, use the ``sys.read_le_uword``/``read_be_uword``/``read_le_long``/``read_be_long``
+helpers (and ``bswap16``/``bswap32`` for writing), which are available on every target.
 
 **bytes versus words versus longs:**
 
@@ -537,8 +539,8 @@ or when adding more stuff to the array later. Here are some examples of arrays::
     char = string[-2]           ; the second-to-last character in the string (Python-style indexing from the end)
 
 .. note::
-    On the 6502-family targets (c64, c128, cx16, pet32) the 8-bit index register limits an array to be
-    indexable by a single byte. This means:
+    On the 6502-family targets (c64, c128, cx16, pet32) the 8-bit index register limits a regular
+    (non-memory-mapped) array to be indexable by a single byte. This means:
 
     - byte/string arrays are limited to 256 elements (255 characters for a string, because of the
       terminating null byte)
@@ -546,6 +548,9 @@ or when adding more stuff to the array later. Here are some examples of arrays::
       length is 128. See below for details about this distinction.
     - long arrays to 64 elements
     - float arrays to 51 elements
+
+    Memory-mapped arrays at a fixed address are not subject to this limit; see
+    "Arrays at a specific memory location" below.
 
     On the m68k targets (amiga500, amiga1200, qemu68k) the total array size limit is **32768 bytes**. There the
     byte/bool array limit is 32768 elements, the word array limit is 16384 elements, and the long, float and
@@ -609,7 +614,7 @@ the total number of elements (rows × columns). Nested list initializers
 
 **Size limitations:**
 
-The combined array size is subject to the same limits as regular 1D arrays:
+For regular (non-memory-mapped) 2D arrays, the combined array size is subject to the same limits as regular 1D arrays:
 
 - For byte arrays (``ubyte``, ``byte``, ``bool``): maximum **256 elements** total (rows × columns ≤ 256).
 - For split word arrays (``uword``, ``word``, ``str``): maximum **256 elements** total, which occupies 512 bytes of storage (LSB and MSB arrays).
@@ -645,6 +650,26 @@ For instance to reference the first 5 rows of the Commodore 64's screen matrix a
 This way you can set the second character on the second row from the top like this::
 
     top5screenrows[41] = '!'
+
+On the 6502-family targets, a memory-mapped array at a fixed address is not limited to 256 bytes or an
+8-bit index: it can be up to 65535 bytes and can be indexed with a byte or a word (16-bit) index::
+
+    &ubyte[1000] screenbuf = $0400
+    uword offset = 888
+    screenbuf[offset] = '!'        ; 16-bit index write
+    ubyte c = screenbuf[offset]    ; 16-bit index read
+
+This applies to both one-dimensional and two-dimensional memory-mapped arrays.
+The byte-indexed form (index 0-255) uses the fast absolute-indexed access.
+For a region of at most 256 bytes, a word index also uses the fast absolute-indexed access
+with the low byte as index, because any valid index into the region is below 256.
+For larger regions, that lowering is used when the compiler can prove the index is below 256
+(for example a constant, a byte-typed expression, or a masked or shifted expression such as
+``offset & $ff`` or ``offset >> 8``). Other word-indexed accesses use the general 16-bit address
+calculation through the compiler's scratch zero-page pointer (no explicit ``@zp`` variable
+is needed), which is slower per access.
+As with any array indexing, the index must be within the declared region; accesses are not
+bounds-checked.
 
 **Array indexing on a pointer variable:**
 

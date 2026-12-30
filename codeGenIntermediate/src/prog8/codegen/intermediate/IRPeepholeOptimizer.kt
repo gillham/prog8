@@ -45,24 +45,25 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
             joinChunks(sub, retainSSA)
             optimizeLoopCounters(sub)
 
-            sub.chunks.withIndex().forEach { (index, chunk1) ->
+            sub.chunks.withIndex().forEach { [index, chunk1] ->
                 // we don't optimize Inline Asm chunks here.
                 val chunk2 = if(index<sub.chunks.size-1) sub.chunks[index+1] else null
                 if(chunk1 is IRCodeChunk && !chunk1.isJumpTable) {
+                    fun runCommonSubexpressionElimination(): Boolean =
+                        eliminateCommonSubexpressions(chunk1) > 0
                     do {
                         val indexedInstructions = chunk1.instructions.withIndex()
                             .map { IndexedValue(it.index, it.value) }
                         val changed = removeNops(chunk1, indexedInstructions)
                                 || replaceConcatZeroMsbWithExt(chunk1, indexedInstructions)
-                                || removeDoubleLoadsAndStores(chunk1, indexedInstructions)
+                                || foldAdjacentMemoryOps(chunk1, indexedInstructions)
                                 || removeDoubleLoadsAndStoresIndexed(chunk1, indexedInstructions)
-                                || foldLoadStoremToStoreim(chunk1, indexedInstructions)
-                                || foldStoremLoadmToLoadr(chunk1, indexedInstructions)
                                 || collapseConversions(chunk1, indexedInstructions)
                                 // dedup matches the loadm+ext pairs that fuseLoadExtend removes, so it must run first
                                 || deduplicateAddressComputations(chunk1)
                                 || fuseLoadExtend(chunk1, indexedInstructions)
                                 || removeUselessArithmetic(chunk1, indexedInstructions)
+                                || runCommonSubexpressionElimination()
                                 || removeNeedlessCompares(chunk1, indexedInstructions)
                                 || removeWeirdBranches(chunk1, chunk2, indexedInstructions)
                                 || removeDoubleSecClc(chunk1, indexedInstructions)
@@ -71,10 +72,9 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
                                 || removeNeedlessLoads(chunk1, indexedInstructions)
                                 || collapseAdjacentLoadrChains(chunk1, indexedInstructions)
                                 || removeDeadStores(chunk1, indexedInstructions)
-                                || removeSelfIdentityOps(chunk1, indexedInstructions)
-                                || simplifyShiftByZero(chunk1, indexedInstructions)
-                                || cancelAdjacentOps(chunk1, indexedInstructions)
-                                || fusePointerPostInc(chunk1, indexedInstructions)
+                                || simplifyTrivialOps(chunk1, indexedInstructions)
+                                || fusePointerIncDec(chunk1, indexedInstructions)
+                                || removeRedundantLoads(chunk1, indexedInstructions)
                                 || removeNops(chunk1, indexedInstructions)   // last time, in case one of the optimizers replaced something with a nop
                     } while (changed)
                 }
@@ -82,7 +82,6 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
             removeEmptyChunks(sub)
             optimizeLoopBodies(sub, retainSSA)
         }
-
         irprog.linkChunks()  // re-link
     }
 
@@ -99,7 +98,7 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
                 if (chunk is IRCodeChunk) {
                     do {
                         val indexed = chunk.instructions.withIndex().map { IndexedValue(it.index, it.value) }
-                        val changed = fusePointerPostInc(chunk, indexed) || removeNops(chunk, indexed)
+                        val changed = fusePointerIncDec(chunk, indexed) || removeNops(chunk, indexed)
                     } while (changed)
                 }
             }
@@ -111,7 +110,7 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
 
     private fun replaceConcatZeroMsbWithExt(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
         var changed = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
+        indexedInstructions.reversed().forEach { [idx, ins] ->
             if (ins.opcode == Opcode.CONCAT && idx>0) {
                 // if the previous instruction loads a zero in the msb, this can be turned into EXT.B instead
                 val msbRegister = ins.srcA?.register
@@ -163,7 +162,7 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
         val removeChunks = mutableListOf<Int>()
         val replaceLabels = mutableMapOf<String, String>()
 
-        sub.chunks.withIndex().forEach { (index, chunk) ->
+        sub.chunks.withIndex().forEach { [index, chunk] ->
             if(chunk is IRCodeChunk && chunk.instructions.isEmpty()) {
                 if(chunk.label==null) {
                     removeChunks += index
@@ -186,7 +185,7 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
             }
         }
 
-        relabelChunks.forEach { (index, label) ->
+        relabelChunks.forEach { [index, label] ->
             val chunk = IRCodeChunk(label, null)
             val subChunk = sub.chunks[index]
             chunk.instructions += subChunk.instructions
@@ -197,7 +196,7 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
         removeChunks.reversed().forEach { index -> sub.chunks.removeAt(index) }
 
         sub.chunks.forEach { chunk ->
-            chunk.instructions.withIndex().forEach { (idx, instr) ->
+            chunk.instructions.withIndex().forEach { [idx, instr] ->
                 if(instr.opcode in OpcodesThatBranch) {
                     val label = instr.labelTarget
                     if(label != null) {
@@ -292,7 +291,7 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
     private fun cleanupPushPop(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
         //  push followed by pop to same target, or different target->replace with load
         var changed = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
+        indexedInstructions.reversed().forEach { [idx, ins] ->
             if(ins.opcode== Opcode.PUSH) {
                 if(idx < chunk.instructions.size-1) {
                     val insAfter = chunk.instructions[idx+1]
@@ -318,7 +317,7 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
         //  double sec, clc
         //  sec+clc or clc+sec
         var changed = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
+        indexedInstructions.reversed().forEach { [idx, ins] ->
             if(ins.opcode== Opcode.SEC || ins.opcode== Opcode.CLC) {
                 if(idx < chunk.instructions.size-1) {
                     val insAfter = chunk.instructions[idx+1]
@@ -360,7 +359,7 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
 
     private fun removeWeirdBranches(chunk: IRCodeChunk, nextChunk: IRCodeChunkBase?, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
         var changed = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
+        indexedInstructions.reversed().forEach { [idx, ins] ->
             val labelSymbol = ins.labelTarget
 
             // remove jump/branch to label immediately below (= next chunk if it has that label)
@@ -407,7 +406,7 @@ class IRPeepholeOptimizer(private val irprog: IRProgram, private val retainSSA: 
         val targetHonorsContract = irprog.options.compTarget.cpu.statusBitsOnMultiByteOps
         if (!targetHonorsContract) return false
         var changed = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
+        indexedInstructions.reversed().forEach { [idx, ins] ->
             if(idx>0 && idx<(indexedInstructions.size-1) && ins.opcode==Opcode.CMPI && ins.immediate?.integerValue==0) {
                 val previous = indexedInstructions[idx-1].value
                 if(previous.dest?.register==ins.srcA?.register) {
@@ -428,7 +427,7 @@ loadr.b r1,r2
 jump p8_label_gen_2
          */
         var changed=false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
+        indexedInstructions.reversed().forEach { [idx, ins] ->
             if(idx>=2 && ins.opcode in OpcodesThatBranchUnconditionally) {
                 val previous = indexedInstructions[idx-1].value
                 val previous2 = indexedInstructions[idx-2].value
@@ -457,7 +456,7 @@ jump p8_label_gen_2
         }
 
         var removedBefore = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
+        indexedInstructions.reversed().forEach { [idx, ins] ->
             // a removal in front of idx shifted the instructions the snapshot still has to visit
             if(removedBefore) return@forEach
             if(idx < chunk.instructions.size-1) {
@@ -722,7 +721,7 @@ jump p8_label_gen_2
 
     private fun collapseAdjacentLoadrChains(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
         var changed = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
+        indexedInstructions.reversed().forEach { [idx, ins] ->
             if(idx >= chunk.instructions.size - 1 || ins.opcode != Opcode.LOADR)
                 return@forEach
 
@@ -739,17 +738,12 @@ jump p8_label_gen_2
         return changed
     }
 
-    private fun removeSelfIdentityOps(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
+    private fun simplifyTrivialOps(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
+        // remove self-identity ops, shifts by a zero count, and adjacent self-inverse op pairs
         var changed = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
+        indexedInstructions.reversed().forEach { [idx, ins] ->
             when(ins.opcode) {
-                Opcode.LOADR -> {
-                    if(ins.dest?.register == ins.srcA?.register) {
-                        chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
-                        changed = true
-                    }
-                }
-                Opcode.ANDR, Opcode.ORR -> {
+                Opcode.LOADR, Opcode.ANDR, Opcode.ORR -> {
                     if(ins.dest?.register == ins.srcA?.register) {
                         chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
                         changed = true
@@ -761,67 +755,49 @@ jump p8_label_gen_2
                         changed = true
                     }
                 }
-                else -> {}
-            }
-        }
-        return changed
-    }
-
-    private fun simplifyShiftByZero(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
-        var changed = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
-            if(idx>0 && ins.opcode in setOf(Opcode.LSLN, Opcode.LSRN, Opcode.ASRN) && ins.srcA != null) {
-                val prev = indexedInstructions[idx-1].value
-                if(prev.opcode == Opcode.LOAD && prev.dest?.register == ins.srcA?.register && prev.immediate?.integerValue == 0) {
-                    chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
-                    chunk.instructions.removeAt(idx-1)
-                    changed = true
-                }
-            }
-        }
-        return changed
-    }
-
-    private fun cancelAdjacentOps(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
-        var changed = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
-            if(idx >= chunk.instructions.size - 1)
-                return@forEach
-            val insAfter = chunk.instructions[idx+1]
-
-            when(ins.opcode) {
-                Opcode.INV -> {
-                    if(insAfter.opcode == Opcode.INV && insAfter.dest?.register == ins.dest?.register) {
-                        chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
-                        chunk.instructions[idx+1] = IRInstructions.simple(Opcode.NOP)
-                        changed = true
+                Opcode.LSLN, Opcode.LSRN, Opcode.ASRN -> {
+                    if(idx>0 && ins.srcA != null) {
+                        val prev = indexedInstructions[idx-1].value
+                        if(prev.opcode == Opcode.LOAD && prev.dest?.register == ins.srcA?.register && prev.immediate?.integerValue == 0) {
+                            chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
+                            chunk.instructions.removeAt(idx-1)
+                            changed = true
+                        }
                     }
                 }
-                Opcode.NEG -> {
-                    if(insAfter.opcode == Opcode.NEG && insAfter.dest?.register == ins.dest?.register) {
-                        chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
-                        chunk.instructions[idx+1] = IRInstructions.simple(Opcode.NOP)
-                        changed = true
-                    }
-                }
-                Opcode.EXT, Opcode.EXTS, Opcode.EXTL, Opcode.EXTLS -> {
-                    if(insAfter.opcode == ins.opcode && insAfter.dest?.register == ins.dest?.register && insAfter.type == ins.type) {
-                        chunk.instructions[idx+1] = IRInstructions.simple(Opcode.NOP)
-                        changed = true
-                    }
-                }
-                Opcode.INC -> {
-                    if(insAfter.opcode == Opcode.DEC && insAfter.dest?.register == ins.dest?.register) {
-                        chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
-                        chunk.instructions[idx+1] = IRInstructions.simple(Opcode.NOP)
-                        changed = true
-                    }
-                }
-                Opcode.DEC -> {
-                    if(insAfter.opcode == Opcode.INC && insAfter.dest?.register == ins.dest?.register) {
-                        chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
-                        chunk.instructions[idx+1] = IRInstructions.simple(Opcode.NOP)
-                        changed = true
+                Opcode.INV, Opcode.NEG, Opcode.EXT, Opcode.EXTS, Opcode.EXTL, Opcode.EXTLS, Opcode.INC, Opcode.DEC -> {
+                    if(idx >= chunk.instructions.size - 1)
+                        return@forEach
+                    val insAfter = chunk.instructions[idx+1]
+                    when(ins.opcode) {
+                        Opcode.INV, Opcode.NEG -> {
+                            if(insAfter.opcode == ins.opcode && insAfter.dest?.register == ins.dest?.register) {
+                                chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
+                                chunk.instructions[idx+1] = IRInstructions.simple(Opcode.NOP)
+                                changed = true
+                            }
+                        }
+                        Opcode.EXT, Opcode.EXTS, Opcode.EXTL, Opcode.EXTLS -> {
+                            if(insAfter.opcode == ins.opcode && insAfter.dest?.register == ins.dest?.register && insAfter.type == ins.type) {
+                                chunk.instructions[idx+1] = IRInstructions.simple(Opcode.NOP)
+                                changed = true
+                            }
+                        }
+                        Opcode.INC -> {
+                            if(insAfter.opcode == Opcode.DEC && insAfter.dest?.register == ins.dest?.register) {
+                                chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
+                                chunk.instructions[idx+1] = IRInstructions.simple(Opcode.NOP)
+                                changed = true
+                            }
+                        }
+                        Opcode.DEC -> {
+                            if(insAfter.opcode == Opcode.INC && insAfter.dest?.register == ins.dest?.register) {
+                                chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
+                                chunk.instructions[idx+1] = IRInstructions.simple(Opcode.NOP)
+                                changed = true
+                            }
+                        }
+                        else -> {}
                     }
                 }
                 else -> {}
@@ -830,37 +806,124 @@ jump p8_label_gen_2
         return changed
     }
 
-    private fun fusePointerPostInc(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
-        // Fuse loadm + loadi/storei + incm on same pointer variable into LOADP_INC/STOREP_INC
-        // Pattern: loadm.l rX, P  ; loadi.b rY,rX,#0  ; ... ; incm.l P  =>  loadp_inc.b rY,P
-        //          loadm.l rX, P  ; storei.b rY,rX,#0 ; ... ; incm.l P => storep_inc.b rY,P
-        // Only if rX is defined once and used once (the loadi/storei), and incm is after.
-        if(chunk.instructions.size < 3) return false
-        // Count register uses
+    // ---- pointer inc/dec fusion ----
+
+    /** the number of times each register is read in [chunk] */
+    private fun countRegisterReads(chunk: IRCodeChunk): MutableMap<VirtualRegister, Int> {
         val readCounts = mutableMapOf<VirtualRegister, Int>()
         for(ins in chunk.instructions) {
             ins.uses.forEach { reg -> readCounts[reg] = (readCounts[reg] ?: 0) + 1 }
         }
+        return readCounts
+    }
 
-        var changed = false
-        // Find loadm indices
-        val loadmByAddr = mutableMapOf<String, MutableList<Int>>() // address string -> list of loadm indices
-        val loadmRegByIdx = mutableMapOf<Int, VirtualRegister>() // loadm idx -> rX
-        for((idx, ins) in indexedInstructions) {
-            if(ins.opcode == Opcode.LOADM && (ins.type == IRDataType.POINTER || ins.type == IRDataType.LONG)) {
-                // the VM's LOADP_INC/STOREP_INC read and write the pointer variable as 4 bytes
-                val addr = ins.memory?.symbolName ?: continue
-                loadmByAddr.getOrPut(addr) { mutableListOf() }.add(idx)
-                loadmRegByIdx[idx] = ins.requireDest().register
+    /**
+     * Collect consecutive pointer-modifying instructions on the pointer variable [symbol],
+     * starting at index [from] and walking [step] per index (use -1 to scan backwards), whose
+     * sizes add up to exactly [elemSize]. Skips nops and unrelated instructions, and stops
+     * (returning null) at a branch, at an instruction referencing the pointer variable that
+     * [amountOf] does not accept, when the next amount would overflow [elemSize], or at an
+     * instruction already claimed by another fusion.
+     */
+    private fun collectPointerMods(
+        chunk: IRCodeChunk, from: Int, step: Int, symbol: String, elemSize: Int,
+        taken: Set<Int>, amountOf: (IRInstruction) -> Int?
+    ): List<Int>? {
+        val collected = mutableListOf<Int>()
+        var total = 0
+        var idx = from
+        while(idx >= 0 && idx < chunk.instructions.size && total < elemSize) {
+            val ins = chunk.instructions[idx]
+            when {
+                ins.opcode == Opcode.NOP -> {}
+                ins.opcode in OpcodesThatBranch -> return null
+                ins.memory?.symbolName == symbol -> {
+                    val amount = amountOf(ins) ?: return null
+                    if(idx in taken || total + amount > elemSize) return null
+                    collected.add(idx)
+                    total += amount
+                }
+            }
+            idx += step
+        }
+        return if(total == elemSize) collected else null
+    }
+
+    /** the fused pointer access that replaces a loadi/storei through the pointer variable */
+    private fun fusedPointerAccess(loadOpcode: Opcode, storeOpcode: Opcode, access: IRInstruction, pointerMem: MemoryReference): IRInstruction =
+        if(access.opcode == Opcode.LOADI)
+            IRInstructions.loadMemory(loadOpcode, access.type!!, access.requireDest().registerNumber, pointerMem)
+        else
+            IRInstructions.storeMemory(storeOpcode, access.type!!, access.requireSrcA().registerNumber, pointerMem)
+
+    /** NOP out [toRemove] and install [toReplace], highest index first, keeping indices stable */
+    private fun applyFusion(chunk: IRCodeChunk, toRemove: Set<Int>, toReplace: Map<Int, IRInstruction>) {
+        val allIndices = (toRemove + toReplace.keys).sortedDescending()
+        for(idx in allIndices) {
+            if(idx in toRemove) {
+                chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
             }
         }
-        // For each incm, try to find matching loadm+loadi/storei
+        for((idx, newIns) in toReplace) {
+            chunk.instructions[idx] = newIns
+        }
+    }
+
+    private fun fusePointerIncDec(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
+        // Fuse loadm + loadi/storei + incm(s) on the same pointer variable into LOADP_INC/STOREP_INC,
+        // and decm(s) + loadm + loadi/storei into LOADP_DEC/STOREP_DEC:
+        // Pattern: loadm.l rX, P ; loadi.b rY,rX,#0 ; ... ; incm P...  =>  loadp_inc.b rY,P
+        //          loadm.l rX, P ; storei.b rY,rX,#0 ; ... ; incm P... => storep_inc.b rY,P
+        //          decm P...  ; loadm.l rX, P ; loadi.b rY,rX,#0  =>  loadp_dec.b rY,P
+        //          decm P...  ; loadm.l rX, P ; storei.b rY,rX,#0 =>  storep_dec.b rY,P
+        // Only if rX is defined once and used once (the loadi/storei). The fused instruction moves
+        // the pointer advance/decrement to the access position, so it must consume exactly
+        // sizeof(access type) worth of incm/decm instructions: on 6502 `p += 2` lowers to two incm
+        // instructions, so a word access must consume both; a single incm around a word access is
+        // `p += 1` and must NOT be fused (fusing it would over-advance). Nothing between the consumed
+        // mods and the access may reference the pointer variable itself, and no control flow may
+        // transfer in or out of that range. Other memory references are allowed: named symbols occupy
+        // disjoint storage, the same assumption the other peephole passes make. (An indirect store
+        // through some other pointer variable could in theory alias the pointer variable itself;
+        // checking that is out of scope here, same as for the other passes.)
+        if(chunk.instructions.size < 3) return false
+        val readCounts = countRegisterReads(chunk)
+
+        // the loadms of pointer variables, collected once for both directions
+        // (the VM's LOADP_INC/DEC and STOREP_INC/DEC read and write the pointer variable as 4 bytes)
+        data class Loadm(val idx: Int, val mem: MemoryReference.Direct, val symbol: String, val reg: VirtualRegister)
+        val loadms = mutableListOf<Loadm>()
+        for([idx, ins] in indexedInstructions) {
+            if(ins.opcode != Opcode.LOADM || (ins.type != IRDataType.POINTER && ins.type != IRDataType.LONG)) continue
+            val mem = ins.memory as? MemoryReference.Direct ?: continue
+            if(mem.symbolName == null) continue
+            loadms.add(Loadm(idx, mem, mem.symbolName!!, ins.requireDest().register))
+        }
+        val loadmBySymbol = loadms.groupBy({ it.symbol }, { it.idx })
+        val loadmRegByIdx = loadms.associate { it.idx to it.reg }
+
         val toRemove = mutableSetOf<Int>()
         val toReplace = mutableMapOf<Int, IRInstruction>()
-        for((incIdx, incIns) in indexedInstructions) {
+        var changed = false
+
+        // a pointer access advances the pointer by the size of a pointer
+        val pointerSize = irprog.options.compTarget.POINTER_MEM_SIZE.toInt()
+        val elemSizeOf: (IRDataType?) -> Int? = {
+            when(it) {
+                IRDataType.BYTE -> 1
+                IRDataType.WORD -> 2
+                IRDataType.POINTER -> pointerSize
+                IRDataType.LONG -> 4
+                else -> null
+            }
+        }
+
+        // post-inc: for each incm, find the matching loadm + loadi/storei before it
+        for([incIdx, incIns] in indexedInstructions) {
             if(incIns.opcode != Opcode.INCM || (incIns.type != IRDataType.POINTER && incIns.type != IRDataType.LONG)) continue
+            if(incIdx in toRemove) continue
             val addr = incIns.memory?.symbolName ?: continue
-            val loadmIndices = loadmByAddr[addr] ?: continue
+            val loadmIndices = loadmBySymbol[addr] ?: continue
             // Find the latest loadm before incm that has a matching loadi/storei using its reg
             for(loadmIdx in loadmIndices.reversed()) {
                 if(loadmIdx >= incIdx) continue
@@ -871,10 +934,10 @@ jump p8_label_gen_2
                 // Find loadi/storei that uses baseReg between loadm and incm
                 var foundIdx: Int? = null
                 var foundIns: IRInstruction? = null
-                for((midIdx, midIns) in indexedInstructions) {
+                for([midIdx, midIns] in indexedInstructions) {
                     if(midIdx !in (loadmIdx + 1)..<incIdx) continue
                     if(midIdx in toRemove || midIdx in toReplace) continue
-                    if(midIns.type == IRDataType.FLOAT || midIns.type == IRDataType.QUAD) continue
+                    if(midIns.type == IRDataType.FLOAT) continue
                     val indirect = midIns.memory as? MemoryReference.Indirect ?: continue
                     if(indirect.pointer.register != baseReg) continue
                     if(midIns.opcode == Opcode.LOADI) {
@@ -892,37 +955,77 @@ jump p8_label_gen_2
                     }
                 }
                 if(foundIdx == null || foundIns == null) continue
-                // the fused increment moves up to foundIdx: nothing up to incm may access the pointer variable
-                val accessed = ((loadmIdx + 1)..<incIdx).any { idx ->
-                    idx != foundIdx && accessesVariable(chunk.instructions[idx], addr)
-                }
-                if(accessed) continue
                 // Also ensure no other use of baseReg between loadm and incm besides this one
                 // Already ensured readCounts==1, but also ensure no other loadm defines same reg
+                val elemSize = elemSizeOf(foundIns.type) ?: continue
+                val consumed = collectPointerMods(chunk, foundIdx + 1, 1, addr, elemSize, toRemove) { ins ->
+                    if(ins.opcode == Opcode.INCM && (ins.type == IRDataType.POINTER || ins.type == IRDataType.LONG)) 1 else null
+                } ?: continue
+                // the fused increment moves up to foundIdx: nothing else up to the last incm may access the pointer variable
+                val skip = consumed.toSet() + foundIdx
+                if(((loadmIdx + 1)..consumed.max()).any { it !in skip && accessesVariable(chunk.instructions[it], addr) }) continue
                 // Fuse
-                val newType = foundIns.type!!
-                val newIns = if(foundIns.opcode == Opcode.LOADI)
-                    IRInstructions.loadMemory(Opcode.LOADP_INC, newType, foundIns.requireDest().registerNumber, IRMemory.direct(addr))
-                else
-                    IRInstructions.storeMemory(Opcode.STOREP_INC, newType, foundIns.requireSrcA().registerNumber, IRMemory.direct(addr))
+                val newIns = fusedPointerAccess(Opcode.LOADP_INC, Opcode.STOREP_INC, foundIns, IRMemory.direct(addr))
                 toReplace[foundIdx] = newIns
                 toRemove.add(loadmIdx)
-                toRemove.add(incIdx)
+                toRemove.addAll(consumed)
                 changed = true
                 break // one incm fuses one loadm
             }
         }
-        if(!changed) return false
-        // Apply replacements and removals in reverse order to keep indices stable
-        val allIndices = (toRemove + toReplace.keys).sortedDescending()
-        for(idx in allIndices) {
-            if(idx in toRemove) {
-                chunk.instructions[idx] = IRInstructions.simple(Opcode.NOP)
+
+        // pre-dec: for each loadm, find the indirect access through its reg after it and the
+        // decm(s) before it. The fused instruction moves the decrement to the access position.
+        for((idx, mem, symbol, reg) in loadms) {
+            if(idx in toRemove) continue
+            if((readCounts[reg] ?: 0) != 1) continue
+            // Find the indirect access through baseReg after the loadm
+            var foundIdx: Int? = null
+            var foundIns: IRInstruction? = null
+            var scanIdx = idx + 1
+            while(scanIdx < chunk.instructions.size) {
+                val scanIns = chunk.instructions[scanIdx]
+                if(scanIns.opcode == Opcode.NOP) { scanIdx++; continue }
+                if(scanIns.opcode in OpcodesThatBranch) break
+                if(scanIns.memory?.symbolName == symbol) break
+                if(scanIns.opcode == Opcode.LOADI || scanIns.opcode == Opcode.STOREI) {
+                    val indirect = scanIns.memory as? MemoryReference.Indirect
+                    if(indirect != null) {
+                        if(indirect.pointer.register == reg && indirect.displacement == 0) {
+                            foundIdx = scanIdx
+                            foundIns = scanIns
+                            break
+                        }
+                        if(indirect.pointer.register == reg) break
+                    }
+                }
+                if(reg in scanIns.definitions) break
+                scanIdx++
             }
+            if(foundIdx == null || foundIns == null) continue
+            if(foundIdx in toReplace) continue
+            val elemSize = elemSizeOf(foundIns.type) ?: continue
+            // decm decrements by 1, subim by its immediate; they must add up to exactly
+            // sizeof(access type) and reference this exact pointer variable
+            val decIndices = collectPointerMods(chunk, idx - 1, -1, symbol, elemSize, toRemove) { si ->
+                if((si.type != IRDataType.POINTER && si.type != IRDataType.LONG) || si.memory != mem) null
+                else when(si.opcode) {
+                    Opcode.DECM -> 1
+                    Opcode.SUBIM -> si.immediate?.integerValue?.takeIf { it > 0 }
+                    else -> null
+                }
+            } ?: continue
+            // the fused decrement moves down to foundIdx: nothing else from the first decm on may access the pointer variable
+            val skipDec = decIndices.toSet() + idx + foundIdx
+            if((decIndices.min()..foundIdx).any { it !in skipDec && accessesVariable(chunk.instructions[it], symbol) }) continue
+            val newIns = fusedPointerAccess(Opcode.LOADP_DEC, Opcode.STOREP_DEC, foundIns, mem)
+            toReplace[foundIdx] = newIns
+            toRemove.add(idx)
+            toRemove.addAll(decIndices)
+            changed = true
         }
-        for((idx, newIns) in toReplace) {
-            chunk.instructions[idx] = newIns
-        }
+        if(!changed) return false
+        applyFusion(chunk, toRemove, toReplace)
         return true
     }
 
@@ -934,7 +1037,7 @@ jump p8_label_gen_2
 
     private fun removeNops(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
         var changed = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
+        indexedInstructions.reversed().forEach { [idx, ins] ->
             if (ins.opcode == Opcode.NOP) {
                 changed = true
                 chunk.instructions.removeAt(idx)
@@ -943,18 +1046,26 @@ jump p8_label_gen_2
         return changed
     }
 
-    private fun foldLoadStoremToStoreim(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
+    private fun foldAdjacentMemoryOps(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
         /*
-        load.b rX, #imm
-        storem.b rX, addr           ->  storeim.b #imm, addr
-         */
-        var changed = false
-        indexedInstructions.forEach { (idx, ins) ->
-            if(ins.opcode==Opcode.STOREM && idx>0) {
-                val prev = indexedInstructions[idx-1].value
-                if(prev.opcode==Opcode.LOAD && prev.immediate !is ImmediateOperand.SymbolAddress) {
-                    val sameReg = ins.srcA?.register == prev.dest?.register
-                    if(sameReg) {
+        Fold adjacent load/store pairs on memory:
+            load.b rX, #imm
+            storem.b rX, addr           ->  storeim.b #imm, addr
+            storem.X rX, addr
+            loadm.X rX, addr            ->  move rX, rX  (m68k only, never for I/O addresses)
+            loadm.X rX, addr
+            storem.X rX, addr           ->  remove the store
+        */
+        val mods = mutableListOf<IndexMod>()
+        val claimed = mutableSetOf<Int>()
+        indexedInstructions.forEach { [idx, ins] ->
+            if(idx == 0) return@forEach
+            val prev = indexedInstructions[idx-1].value
+            if(ins.opcode == Opcode.STOREM) {
+                if(prev.opcode == Opcode.LOAD && prev.immediate !is ImmediateOperand.SymbolAddress
+                    && idx !in claimed && idx-1 !in claimed) {
+                    // load.b rX, #imm ; storem.b rX, addr -> storeim.b #imm, addr
+                    if(ins.srcA?.register == prev.dest?.register) {
                         val newIns = when(val immediate = prev.immediate) {
                             is ImmediateOperand.Integer -> IRInstructions.storeImmediate(ins.type!!, immediate.value, ins.requireMemory())
                             // only a quad store holds all 64 bits of the immediate, such as a quad stored into an 8-byte pointer
@@ -964,56 +1075,40 @@ jump p8_label_gen_2
                             else -> null
                         }
                         if(newIns != null) {
-                            chunk.instructions[idx] = newIns
-                            chunk.instructions[idx-1] = IRInstructions.simple(Opcode.NOP)
-                            changed = true
+                            mods.add(IndexMod(idx, newIns))
+                            mods.add(IndexMod(idx-1, null))
+                            claimed.add(idx); claimed.add(idx-1)
                         }
                     }
                 }
-            }
-        }
-        return changed
-    }
-
-    private fun foldStoremLoadmToLoadr(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
-        if(!irprog.options.compTarget.cpu.is68k)
-            return false
-        var changed = false
-        indexedInstructions.forEach { (idx, ins) ->
-            if (ins.opcode != Opcode.LOADM || idx == 0)
-                return@forEach
-            val prev = indexedInstructions[idx - 1].value
-            if (prev.opcode != Opcode.STOREM || prev.type != ins.type || prev.memory != ins.memory)
-                return@forEach
-            val memory = ins.memory
-            if (memory !is MemoryReference.Direct)
-                return@forEach
-            val absoluteAddress = memory.absoluteAddress
-            if (absoluteAddress != null && irprog.options.compTarget.isIOAddress(absoluteAddress.value + memory.displacement.toUInt()))
-                return@forEach
-            val source = prev.srcA ?: return@forEach
-            val destination = ins.dest ?: return@forEach
-            chunk.instructions[idx] = IRInstructions.move(destination, source)
-            changed = true
-        }
-        return changed
-    }
-
-    private fun removeDoubleLoadsAndStores(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
-        var changed = false
-        indexedInstructions.forEach { (idx, ins) ->
-            if(ins.opcode==Opcode.STOREM && idx>0) {
-                val prev = indexedInstructions[idx-1].value
-                if(prev.opcode==Opcode.LOADM) {
+                else if(prev.opcode == Opcode.LOADM && idx !in claimed) {
                     // loadm.X rX,something | storem.X rX,something ?? -> get rid of the store.
                     if(ins.memory == prev.memory) {
-                        changed=true
-                        chunk.instructions.removeAt(idx)
+                        mods.add(IndexMod(idx, null))
+                        claimed.add(idx)
                     }
                 }
             }
+            else if(ins.opcode == Opcode.LOADM && irprog.options.compTarget.cpu.is68k
+                && idx !in claimed && idx-1 !in claimed) {
+                if (prev.opcode != Opcode.STOREM || prev.type != ins.type || prev.memory != ins.memory)
+                    return@forEach
+                val memory = ins.memory
+                if (memory !is MemoryReference.Direct)
+                    return@forEach
+                val absoluteAddress = memory.absoluteAddress
+                if (absoluteAddress != null && irprog.options.compTarget.isIOAddress(absoluteAddress.value + memory.displacement.toUInt()))
+                    return@forEach
+                val source = prev.srcA ?: return@forEach
+                val destination = ins.dest ?: return@forEach
+                // storem.X rX, addr ; loadm.X rX, addr -> move rX, rX (the store stays: it may be observable)
+                mods.add(IndexMod(idx, IRInstructions.move(destination, source)))
+                claimed.add(idx)
+            }
+        }
 
 /*
+
     Possible other optimizations:
             // detect multiple loads to the same target registers, only keep first (if source is not I/O memory)
             // detect multiple stores to the same target, only keep first (if target is not I/O memory)
@@ -1023,6 +1118,75 @@ jump p8_label_gen_2
             // detect multiple registers being assigned the same value (and not changed) - use only 1 of them  (hard!)
             // ...
 */
+
+        if(mods.isEmpty()) return false
+        applyModsDescending(chunk, mods)
+        return true
+    }
+
+    private fun removeRedundantLoads(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
+        if(chunk.instructions.size < 2) return false
+        val pointerSize = irprog.options.compTarget.POINTER_MEM_SIZE.toInt()
+
+        fun isSafeMemory(memory: MemoryReference): Boolean = when(memory) {
+            is MemoryReference.Direct -> memory.base is AddressBase.FrameSlot || memory.base is AddressBase.Symbol
+            is MemoryReference.Indirect -> true
+            is MemoryReference.IndirectIndexed -> true
+            is MemoryReference.Indexed -> false
+        }
+
+        fun isBarrier(ins: IRInstruction): Boolean {
+            if(ins.opcode in OpcodesWithSideEffects) return true
+            if(ins.controlFlow != ControlFlowEffect.FALLTHROUGH) return true
+            return ins.memoryEffect != MemoryEffect.NONE && ins.memoryEffect != MemoryEffect.READ
+        }
+
+        val replaced = mutableSetOf<Int>()
+        var changed = false
+
+        for([currPos, currEntry] in indexedInstructions.withIndex()) {
+            val currIdx = currEntry.index
+            val currIns = currEntry.value
+            if(currIdx in replaced) continue
+            if(currIns.opcode != Opcode.LOADM && currIns.opcode != Opcode.LOADI) continue
+            val currMemory = currIns.memory ?: continue
+            if(!isSafeMemory(currMemory)) continue
+            val currDest = currIns.dest ?: continue
+            val currType = currIns.type ?: continue
+
+            val memoryRegs = currMemory.registers.mapTo(mutableSetOf()) { it.register }
+            val midDefined = mutableSetOf<VirtualRegister>()
+
+            for(prevPos in currPos - 1 downTo 0) {
+                val prevEntry = indexedInstructions[prevPos]
+                val prevIdx = prevEntry.index
+                val prevIns = prevEntry.value
+                if(isBarrier(prevIns)) break
+
+                val prevDest = prevIns.dest
+                val prevType = prevIns.type
+                val canReuse = prevIdx !in replaced &&
+                    prevIns.opcode == currIns.opcode &&
+                    prevIns.memory == currMemory &&
+                    prevDest != null && prevType != null &&
+                    RegisterPacker.memoryLoadTypesCompatible(prevType, currType, pointerSize) &&
+                    memoryRegs.none { it in midDefined } &&
+                    prevDest.register !in midDefined &&
+                    prevDest.register !in memoryRegs
+
+                if(canReuse) {
+                    if(prevDest.register == currDest.register) {
+                        chunk.instructions[currIdx] = IRInstructions.simple(Opcode.NOP)
+                    } else {
+                        chunk.instructions[currIdx] = IRInstructions.move(currType, currDest.registerNumber, prevDest.registerNumber)
+                    }
+                    replaced.add(currIdx)
+                    changed = true
+                    break
+                }
+
+                midDefined += prevIns.definitions
+            }
         }
         return changed
     }
@@ -1049,7 +1213,7 @@ jump p8_label_gen_2
         val toRemove = mutableSetOf<Int>()
 
         // Phase 1: LOADX -> STOREX redundant store (same value, same index, same address, no intervening value use)
-        for((currPos, currEntry) in indexedInstructions.withIndex()) {
+        for([currPos, currEntry] in indexedInstructions.withIndex()) {
             val currIdx = currEntry.index
             val currIns = currEntry.value
             if(currIdx in toRemove) continue
@@ -1088,7 +1252,7 @@ jump p8_label_gen_2
         }
 
         // Phase 2: dead store for indexed ops - earlier STOREX/STOREZX overwritten by later STOREX/STOREZX with same location/index
-        for((currPos, currEntry) in indexedInstructions.withIndex()) {
+        for([currPos, currEntry] in indexedInstructions.withIndex()) {
             val currIdx = currEntry.index
             val currIns = currEntry.value
             if(currIdx in toRemove) continue
@@ -1132,7 +1296,7 @@ jump p8_label_gen_2
     private fun simplifyConstantReturns(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
         //  use a RETURNI when a RETURNR is just returning a constant that was loaded into a register just before
         var changed = false
-        indexedInstructions.reversed().forEach { (idx, ins) ->
+        indexedInstructions.reversed().forEach { [idx, ins] ->
             if(ins.opcode==Opcode.RETURNR) {
                 if(idx>0) {
                     val insBefore = chunk.instructions[idx-1]
@@ -1156,6 +1320,19 @@ jump p8_label_gen_2
         return changed
     }
 
+    data class IndexMod(val idx: Int, val replacement: IRInstruction?)   // null replacement = delete
+
+    /** apply index-based mods in descending index order: install replacements, physically remove deletions */
+    private fun applyModsDescending(chunk: IRCodeChunk, mods: List<IndexMod>) {
+        for(mod in mods.sortedByDescending { it.idx }) {
+            if(mod.replacement == null) {
+                if(mod.idx < chunk.instructions.size) chunk.instructions.removeAt(mod.idx)
+            } else {
+                chunk.instructions[mod.idx] = mod.replacement
+            }
+        }
+    }
+
     private fun collapseConversions(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
         // Collapse adjacent conversions that compose into a single cheaper conversion:
         //   ext.b  rX,rA + ext.w  rY,rX -> extl.b  rY,rA     (zero-extends compose)
@@ -1171,13 +1348,12 @@ jump p8_label_gen_2
         if(chunk.instructions.size<2) return false
         val readCounts = chunk.usedRegisters().readRegs.withDefault { 0 }
 
-        class Mod(val idx: Int, val replacement: IRInstruction?)   // null replacement = delete
-        val mods = mutableListOf<Mod>()
+        val mods = mutableListOf<IndexMod>()
         val claimed = mutableSetOf<Int>()
 
         for(k in 0 until indexedInstructions.size-1) {
-            val (i, inner) = indexedInstructions[k]
-            val (_, outer) = indexedInstructions[k+1]
+            val [i, inner] = indexedInstructions[k]
+            val [_, outer] = indexedInstructions[k+1]
             val mid = inner.dest?.register
 
             fun singleResult(opcode: Opcode) =
@@ -1193,16 +1369,16 @@ jump p8_label_gen_2
                         && mid!=null && mid==outer.srcA?.register
                         && readCounts.getValue(mid)==1 -> {
                     val newOp = if(inner.opcode==Opcode.EXTS && outer.opcode==Opcode.EXTS) Opcode.EXTLS else Opcode.EXTL
-                    mods.add(Mod(i+1, null))
-                    mods.add(Mod(i, singleResult(newOp)))
+                    mods.add(IndexMod(i+1, null))
+                    mods.add(IndexMod(i, singleResult(newOp)))
                 }
                 // truncate-long-to-word followed by zero-extend word-to-long == mask with $ffff
                 inner.opcode==Opcode.LSIGW && inner.type==IRDataType.LONG
                         && outer.opcode==Opcode.EXT && outer.type==IRDataType.WORD
                         && mid!=null && mid==outer.srcA?.register && inner.srcA!=null && outer.dest!=null
                         && readCounts.getValue(mid)==1 -> {
-                    mods.add(Mod(i+1, IRInstructions.binaryImmediate(Opcode.AND, IRDataType.LONG, outer.requireDest().registerNumber, 0xffff)))
-                    mods.add(Mod(i, IRInstructions.move(IRDataType.LONG, outer.requireDest().registerNumber, inner.requireSrcA().registerNumber)))
+                    mods.add(IndexMod(i+1, IRInstructions.binaryImmediate(Opcode.AND, IRDataType.LONG, outer.requireDest().registerNumber, 0xffff)))
+                    mods.add(IndexMod(i, IRInstructions.move(IRDataType.LONG, outer.requireDest().registerNumber, inner.requireSrcA().registerNumber)))
                 }
                 // truncate-long/word-to-byte followed by zero-extend byte-to-word == mask with $ff.
                 // This is only valid when the source and destination have the same type, because
@@ -1214,26 +1390,17 @@ jump p8_label_gen_2
                         && readCounts.getValue(mid)==1
                         && inner.type == outer.requireDest().type -> {
                     val resultType = outer.requireDest().type
-                    mods.add(Mod(i+1, IRInstructions.binaryImmediate(Opcode.AND, resultType, outer.requireDest().registerNumber, 0xff)))
-                    mods.add(Mod(i, IRInstructions.move(resultType, outer.requireDest().registerNumber, inner.requireSrcA().registerNumber)))
+                    mods.add(IndexMod(i+1, IRInstructions.binaryImmediate(Opcode.AND, resultType, outer.requireDest().registerNumber, 0xff)))
+                    mods.add(IndexMod(i, IRInstructions.move(resultType, outer.requireDest().registerNumber, inner.requireSrcA().registerNumber)))
                 }
                 else -> continue
             }
             claimed.add(i)
             claimed.add(i+1)
         }
-        var changed = false
-        for(mod in mods.sortedByDescending { it.idx }) {
-            if(mod.replacement==null) {
-                chunk.instructions.removeAt(mod.idx)
-                changed = true
-            }
-            else {
-                chunk.instructions[mod.idx] = mod.replacement
-                changed = true
-            }
-        }
-        return changed
+        if(mods.isEmpty()) return false
+        applyModsDescending(chunk, mods)
+        return true
     }
 
     private fun fuseLoadExtend(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
@@ -1242,13 +1409,12 @@ jump p8_label_gen_2
         // the intermediate register and the separate conversion. Covers zero/sign extension for byte/word sources.
         if (chunk.instructions.size < 2) return false
         val readCounts = chunk.usedRegisters().readRegs.withDefault { 0 }
-        class Mod(val idx: Int, val replacement: IRInstruction?)   // null = delete
-        val mods = mutableListOf<Mod>()
+        val mods = mutableListOf<IndexMod>()
         val claimed = mutableSetOf<Int>()
 
         for (k in 0 until indexedInstructions.size - 1) {
-            val (i, inner) = indexedInstructions[k]
-            val (_, outer) = indexedInstructions[k + 1]
+            val [i, inner] = indexedInstructions[k]
+            val [_, outer] = indexedInstructions[k + 1]
             if (i in claimed || i + 1 in claimed) continue
             val mid = inner.dest?.register
             if (mid == null || mid != outer.srcA?.register) continue
@@ -1280,22 +1446,14 @@ jump p8_label_gen_2
 
             val destReg = outer.requireDest().registerNumber
             val fused = IRInstructions.loadMemory(newOpcode, innerType, destReg, inner.requireMemory())
-            mods.add(Mod(i, fused))
-            mods.add(Mod(i + 1, null))
+            mods.add(IndexMod(i, fused))
+            mods.add(IndexMod(i + 1, null))
             claimed.add(i)
             claimed.add(i + 1)
         }
 
         if (mods.isEmpty()) return false
-        // apply mods in reverse index order
-        val byIdx = mods.sortedByDescending { it.idx }
-        for (m in byIdx) {
-            if (m.replacement == null) {
-                if (m.idx < chunk.instructions.size) chunk.instructions.removeAt(m.idx)
-            } else {
-                if (m.idx < chunk.instructions.size) chunk.instructions[m.idx] = m.replacement
-            }
-        }
+        applyModsDescending(chunk, mods)
         return true
     }
 
@@ -1371,8 +1529,7 @@ jump p8_label_gen_2
         if(groups.size < 2) return false
 
         // For each later group, find earliest earlier group with same (buf,idx) and no barrier; replace it
-        class Mod(val idx: Int, val replacement: IRInstruction?)
-        val mods = mutableListOf<Mod>()
+        val mods = mutableListOf<IndexMod>()
         val claimed = mutableSetOf<Int>()
         for(j in groups.indices) {
             val gj = groups[j]
@@ -1402,19 +1559,227 @@ jump p8_label_gen_2
             if(found != null) {
                 // replace gj's 4 insns with single loadr.p
                 if(gj.startIdx in claimed || gj.startIdx+1 in claimed || gj.startIdx+2 in claimed || gj.startIdx+3 in claimed) continue
-                mods.add(Mod(gj.startIdx + 3, null))
-                mods.add(Mod(gj.startIdx + 2, null))
-                mods.add(Mod(gj.startIdx + 1, null))
-                mods.add(Mod(gj.startIdx, IRInstructions.move(IRDataType.POINTER, gj.destReg, found.destReg)))
+                mods.add(IndexMod(gj.startIdx + 3, null))
+                mods.add(IndexMod(gj.startIdx + 2, null))
+                mods.add(IndexMod(gj.startIdx + 1, null))
+                mods.add(IndexMod(gj.startIdx, IRInstructions.move(IRDataType.POINTER, gj.destReg, found.destReg)))
                 claimed.add(gj.startIdx); claimed.add(gj.startIdx+1); claimed.add(gj.startIdx+2); claimed.add(gj.startIdx+3)
             }
         }
         if(mods.isEmpty()) return false
-        for(mod in mods.sortedByDescending { it.idx }) {
-            if(mod.replacement == null) chunk.instructions.removeAt(mod.idx)
-            else chunk.instructions[mod.idx] = mod.replacement
-        }
+        applyModsDescending(chunk, mods)
         return true
+    }
+
+    private sealed interface CseKey {
+        data class Const(val type: IRDataType, val value: Int) : CseKey
+        data class AddImm(val type: IRDataType, val vn: Int, val delta: Int) : CseKey
+        data class BinaryImm(val opcode: Opcode, val type: IRDataType, val vn: Int, val imm: Int) : CseKey
+        data class BinaryReg(val opcode: Opcode, val type: IRDataType, val vnA: Int, val vnB: Int) : CseKey
+        data class Unary(val opcode: Opcode, val srcType: IRDataType, val destType: IRDataType, val vn: Int) : CseKey
+    }
+
+    /**
+     * Runs the local common-subexpression pass, plus dead-write/nop cleanup, over every code chunk.
+     * Used by backends that promote memory-resident locals into registers after IR generation (m68k).
+     */
+    fun applyCommonSubexpressionElimination() {
+        irprog.foreachSub { sub ->
+            sub.chunks.forEach { chunk ->
+                if (chunk is IRCodeChunk && !chunk.isJumpTable) {
+                    do {
+                        val numRewrites = eliminateCommonSubexpressions(chunk)
+                        var changed = numRewrites > 0
+                        if (chunk.instructions.isNotEmpty()) {
+                            val indexed = chunk.instructions.withIndex().map { IndexedValue(it.index, it.value) }
+                            if (removeDeadStores(chunk, indexed))
+                                changed = true
+                        }
+                        if (chunk.instructions.isNotEmpty()) {
+                            val indexed = chunk.instructions.withIndex().map { IndexedValue(it.index, it.value) }
+                            if (removeNops(chunk, indexed))
+                                changed = true
+                        }
+                    } while (changed)
+                }
+            }
+        }
+    }
+
+    internal fun eliminateCommonSubexpressions(chunk: IRCodeChunk): Int {
+        // Local value numbering within a single basic block for pure integer register arithmetic.
+        // Memory reads/writes do not affect register values; control flow and side effects reset state.
+        if (chunk.instructions.size < 2) return 0
+
+        val integerTypes = setOf(IRDataType.BYTE, IRDataType.WORD, IRDataType.LONG)
+        val regToVn = mutableMapOf<VirtualRegister, Int>()
+        val regType = mutableMapOf<VirtualRegister, IRDataType>()
+        val vnHolders = mutableMapOf<Int, LinkedHashSet<VirtualRegister>>()
+        val exprToVn = mutableMapOf<CseKey, Int>()
+        var nextVn = 0
+
+        fun maskFor(type: IRDataType, value: Int): Int = when (type) {
+            IRDataType.BYTE -> value and 0xFF
+            IRDataType.WORD -> value and 0xFFFF
+            else -> value
+        }
+
+        fun resetState() {
+            regToVn.clear()
+            regType.clear()
+            vnHolders.clear()
+            exprToVn.clear()
+        }
+
+        fun detachReg(reg: VirtualRegister) {
+            val oldVn = regToVn.remove(reg) ?: return
+            val holders = vnHolders[oldVn] ?: return
+            holders.remove(reg)
+            if (holders.isEmpty())
+                vnHolders.remove(oldVn)
+        }
+
+        fun attachReg(reg: VirtualRegister, type: IRDataType, vn: Int) {
+            detachReg(reg)
+            regToVn[reg] = vn
+            regType[reg] = type
+            vnHolders.getOrPut(vn) { LinkedHashSet() }.add(reg)
+        }
+
+        fun getOrAssignVn(reg: VirtualRegister, type: IRDataType): Int {
+            val existing = regToVn[reg]
+            if (existing != null && regType[reg] == type)
+                return existing
+            val vn = nextVn++
+            attachReg(reg, type, vn)
+            return vn
+        }
+
+        fun flagsMightBeRead(idx: Int): Boolean {
+            for (k in idx + 1 until chunk.instructions.size) {
+                val next = chunk.instructions[k]
+                if (next.opcode == Opcode.NOP) continue
+                when (next.statusEffect) {
+                    StatusEffect.READS, StatusEffect.READS_AND_SETS, StatusEffect.UNKNOWN -> return true
+                    StatusEffect.SETS -> return false
+                    StatusEffect.NONE -> {}
+                }
+                if (next.controlFlow != ControlFlowEffect.FALLTHROUGH) return false
+            }
+            return false
+        }
+
+        fun exprKeyFor(ins: IRInstruction): Pair<IRDataType, CseKey>? {
+            val type = ins.type ?: return null
+            if (type !in integerTypes) return null
+            val dest = ins.dest ?: return null
+            val destType = dest.type
+            if (destType !in integerTypes) return null
+
+            return when (ins.opcode) {
+                Opcode.INC -> destType to CseKey.AddImm(destType, getOrAssignVn(dest.register, destType), 1)
+                Opcode.DEC -> destType to CseKey.AddImm(destType, getOrAssignVn(dest.register, destType), maskFor(destType, -1))
+                Opcode.ADD -> {
+                    val imm = ins.immediate?.integerValue ?: return null
+                    destType to CseKey.AddImm(destType, getOrAssignVn(dest.register, destType), maskFor(destType, imm))
+                }
+                Opcode.SUB -> {
+                    val imm = ins.immediate?.integerValue ?: return null
+                    destType to CseKey.AddImm(destType, getOrAssignVn(dest.register, destType), maskFor(destType, -imm))
+                }
+                Opcode.MUL, Opcode.MULS, Opcode.AND, Opcode.OR, Opcode.XOR -> {
+                    val imm = ins.immediate?.integerValue ?: return null
+                    destType to CseKey.BinaryImm(ins.opcode, destType, getOrAssignVn(dest.register, destType), maskFor(destType, imm))
+                }
+                Opcode.LSLI, Opcode.LSRI, Opcode.ASRI, Opcode.BITSET, Opcode.BITCLR, Opcode.BITTOG -> {
+                    val imm = ins.immediate?.integerValue ?: return null
+                    destType to CseKey.BinaryImm(ins.opcode, destType, getOrAssignVn(dest.register, destType), imm)
+                }
+                Opcode.LSL -> destType to CseKey.BinaryImm(Opcode.LSLI, destType, getOrAssignVn(dest.register, destType), 1)
+                Opcode.LSR -> destType to CseKey.BinaryImm(Opcode.LSRI, destType, getOrAssignVn(dest.register, destType), 1)
+                Opcode.ASR -> destType to CseKey.BinaryImm(Opcode.ASRI, destType, getOrAssignVn(dest.register, destType), 1)
+                Opcode.NEG, Opcode.INV -> {
+                    destType to CseKey.Unary(ins.opcode, destType, destType, getOrAssignVn(dest.register, destType))
+                }
+                Opcode.ADDR, Opcode.MULR, Opcode.MULSR, Opcode.ANDR, Opcode.ORR, Opcode.XORR -> {
+                    val src = ins.srcA ?: return null
+                    val vnA = getOrAssignVn(dest.register, destType)
+                    val vnB = getOrAssignVn(src.register, src.type)
+                    destType to CseKey.BinaryReg(ins.opcode, destType, minOf(vnA, vnB), maxOf(vnA, vnB))
+                }
+                Opcode.SUBR, Opcode.LSLN, Opcode.LSRN, Opcode.ASRN -> {
+                    val src = ins.srcA ?: return null
+                    val vnA = getOrAssignVn(dest.register, destType)
+                    val vnB = getOrAssignVn(src.register, src.type)
+                    destType to CseKey.BinaryReg(ins.opcode, destType, vnA, vnB)
+                }
+                Opcode.EXT, Opcode.EXTS, Opcode.EXTL, Opcode.EXTLS,
+                Opcode.LSIGB, Opcode.LSIGW, Opcode.MSIGB, Opcode.MSIGW, Opcode.BSIGB, Opcode.MIDB,
+                Opcode.SQUARE -> {
+                    val src = ins.srcA ?: return null
+                    destType to CseKey.Unary(ins.opcode, type, destType, getOrAssignVn(src.register, src.type))
+                }
+                else -> null
+            }
+        }
+
+        val mods = mutableListOf<IndexMod>()
+        for (idx in chunk.instructions.indices) {
+            val ins = chunk.instructions[idx]
+            if (ins.opcode == Opcode.NOP) continue
+            if (ins.controlFlow != ControlFlowEffect.FALLTHROUGH || ins.opcode in OpcodesWithSideEffects) {
+                resetState()
+                continue
+            }
+            if (ins.opcode == Opcode.LOADR) {
+                val dest = ins.dest
+                val src = ins.srcA
+                if (dest != null && src != null && dest.type in integerTypes && src.type == dest.type) {
+                    val srcVn = getOrAssignVn(src.register, src.type)
+                    attachReg(dest.register, dest.type, srcVn)
+                } else {
+                    ins.definitions.forEach { detachReg(it) }
+                }
+                continue
+            }
+
+            if (ins.opcode == Opcode.LOAD) {
+                val dest = ins.dest
+                val imm = ins.immediate?.integerValue
+                if (dest != null && imm != null && dest.type in integerTypes) {
+                    val key = CseKey.Const(dest.type, maskFor(dest.type, imm))
+                    val vn = exprToVn.getOrPut(key) { nextVn++ }
+                    attachReg(dest.register, dest.type, vn)
+                } else {
+                    ins.definitions.forEach { detachReg(it) }
+                }
+                continue
+            }
+
+            val expr = exprKeyFor(ins)
+            if (expr != null) {
+                val [destType, key] = expr
+                val destReg = ins.requireDest().register
+                val existingVn = exprToVn[key]
+                val holder = existingVn?.let { vn ->
+                    vnHolders[vn]?.firstOrNull { it != destReg && regType[it] == destType }
+                }
+                if (existingVn != null && holder != null && ins.statusEffect == StatusEffect.NONE && !flagsMightBeRead(idx)) {
+                    mods.add(IndexMod(idx, IRInstructions.move(destType, destReg.num, holder.num)))
+                    attachReg(destReg, destType, existingVn)
+                } else {
+                    val vn = existingVn ?: nextVn++.also { exprToVn[key] = it }
+                    attachReg(destReg, destType, vn)
+                }
+                continue
+            }
+
+            ins.definitions.forEach { detachReg(it) }
+        }
+
+        if (mods.isEmpty()) return 0
+        applyModsDescending(chunk, mods)
+        return mods.size
     }
 
     private fun removeDeadStores(chunk: IRCodeChunk, indexedInstructions: List<IndexedValue<IRInstruction>>): Boolean {
@@ -1428,7 +1793,7 @@ jump p8_label_gen_2
         val pendingWrites = mutableMapOf<VirtualRegister, Pair<Int, Boolean>>()  // reg -> (writeIdx, wasRead)
         val deadStores = mutableSetOf<Int>()
 
-        indexedInstructions.forEach { (idx, ins) ->
+        indexedInstructions.forEach { [idx, ins] ->
             if (ins.opcode in OpcodesWithSideEffects) {
                 // Instruction has side effects, must never be removed as dead store,
                 // AND it also counts as a "read" of all current pending registers to avoid them being removed

@@ -9,6 +9,7 @@ import prog8.code.core.CompilationTimings
 import prog8.code.core.ICompilationTarget
 import prog8.code.core.IErrorReporter
 import prog8.codegen.intermediate.IRCodeGen
+import prog8.codegen.intermediate.IRPeepholeOptimizer
 import prog8.codegen.intermediate.StackFrameLayout
 import prog8.intermediate.*
 
@@ -63,6 +64,18 @@ class M68kCodeGenerator(val retainSSA: Boolean): ICodeGeneratorBackend {
                 }.mapKeys { (sub, _) -> sub.label }
                 StackFrameLayout(irProgram, errors, pressure).apply()
             }
+            // promotion numbers past the program-wide maximum; compact again, as a .p8ir file with frames gets
+            renumberVregsPerSubroutine(irProgram)?.let {
+                virtualRegisterTypes = it
+            }
+        }
+
+        // Promotion turned hot memory-resident locals into registers; repeat the local
+        // common-subexpression pass so repeated arithmetic on those promoted values is shared.
+        if (options.optimize) {
+            CompilationTimings.measure("post-promotion CSE") {
+                IRPeepholeOptimizer(irProgram, retainSSA).applyCommonSubexpressionElimination()
+            }
         }
 
         if (options.dumpVariables)
@@ -80,7 +93,7 @@ class M68kCodeGenerator(val retainSSA: Boolean): ICodeGeneratorBackend {
         }
 
         // Frame-pointer omission: mark framed subroutines that need no frame (no locals/spills,
-        // stack-passed arguments only, no callee-saved registers, no hand-written A5 references)
+        // stack-passed arguments present, no callee-saved registers, no hand-written A5 references)
         // so AsmGen skips the link/unlk pair and addresses incoming arguments relative to SP.
         // Subroutines that gain callee-saved registers during allocation keep their frame.
         for (sub in irProgram.allSubs()) {

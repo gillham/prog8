@@ -250,15 +250,20 @@ Miscellaneous
     6502 targets but 32-bit longs on m68k targets).
     Caution: when using peekw to get words out of an array pointer, make sure the array is *not* a split word array
     (peekw requires the LSB and MSB of the word value to be consecutive in memory).
+    On m68k targets the address must be even: a 68000 raises an address error on an odd address
+    (a 68020 or later allows it, but slower). Use ``sys.read_be_uword`` if the address may be odd.
 
 :index:`peekp` (address)  **experimental, may change or be removed**
     reads a pointer value at the given address in memory. This is the portable way to read an address:
     On 16-bit targets this reads 2 bytes (like peekw), on 32-bit targets this reads 4 bytes (like peekl),
     and on 64-bit targets (llvm64) this reads 8 bytes (like peekq, but it returns the address as a uquad).
+    On m68k targets the address must be even (see ``peekl``).
 
 :index:`peekl` (address)
     reads the signed long value at the given address in memory. Long is read in the target's native byte order:
     little-endian (lsb first) on the 6502 targets, big-endian (msb first) on the m68k targets.
+    On m68k targets the address must be even: a 68000 raises an address error on an odd address
+    (a 68020 or later allows it, but slower). Use ``sys.read_be_long`` if the address may be odd.
 
 :index:`peekq` (address)
     reads the signed 64-bit quad value at the given address in memory, in the target's native byte order.
@@ -278,10 +283,12 @@ Miscellaneous
     writes the word value at the given address in memory, in the target's native byte order:
     little-endian (lsb first) on the 6502 targets, big-endian (msb first) on the m68k targets.
     To write addresses or pointers portably, use ``pokep`` instead.
+    On m68k targets the address must be even: a 68000 raises an address error on an odd address.
 
 :index:`pokel` (address, value)
     writes the signed long value at the given address in memory, in the target's native byte order:
     little-endian (lsb first) on the 6502 targets, big-endian (msb first) on the m68k targets.
+    On m68k targets the address must be even: a 68000 raises an error on an odd address.
 
 :index:`pokeq` (address, value)
     writes the 64-bit quad or uquad value at the given address in memory, in the target's native byte order.
@@ -294,6 +301,7 @@ Miscellaneous
     writes the pointer value at the given address in memory.
     On 16-bit targets this writes 2 bytes (like pokew), on 32-bit targets this writes 4 bytes (like pokel),
     and on 64-bit targets (llvm64) this writes 8 bytes (like pokeq).
+    On m68k targets the address must be even (see ``pokel``).
 
 :index:`pokemon` (address, value)
     Like poke(), but also returns the previous value in the given address.
@@ -2001,14 +2009,18 @@ manipulation
     Returns pointer to first non-whitespace character at the start of the string (non-destructive ltrim)
 
 ``nappend (string, suffix, maxlength) -> ubyte length``
-    Appends the suffix string to the other string, up to the given maximum length of the combined string.
+    Appends the suffix string to the other string, up to the given maximum length of the combined string
+    (excluding the terminating 0 byte).
     It is assumed the target string buffer is large enough to contain the result (which includes a terminating 0 byte),
     so it must be at least ``maxlength+1`` bytes long.
+    If ``maxlength`` is smaller than the current length of ``string``, nothing is appended and the current length is returned.
     Returns the length of the combined string.
 
 ``ncopy (from, to, maxlength) -> ubyte length``
-    Copy a string to another, overwriting that one, but limited to the given length.
-    Returns the length of the string that was copied.
+    Copy a string to another, overwriting that one, limited to at most ``maxlength`` characters
+    (excluding the terminating 0 byte). The result is always 0-terminated, so it is assumed the target
+    string buffer is large enough to contain the result, and must be at least ``maxlength+1`` bytes long.
+    Returns the length of the string that was copied (the source length, or ``maxlength`` if the source is longer).
 
 ``next_token(str source, str delimiters) -> str``
     Tokenize the source string according to the list of delimiter characters. Like C's ``strtok`` function.
@@ -2102,6 +2114,58 @@ searching
 
 ``startswith (string, prefix) -> bool``
     Returns true if string starts with prefix, otherwise false
+
+
+sysargs  (cx16, c64)
+^^^^^^^^^^^^^^^^^^^^
+.. index:: pair: Libraries; sysargs
+
+Reads the parameters of a BASIC ``SYS`` statement, for a program started from BASIC with the
+default ``%launcher basic``. For example, typing ``SYS 2071,123,"HELLO",1+2`` (the address is
+the one ``LIST`` shows for your program) passes four arguments: the number 123, the string
+``HELLO``, and the number 3, since BASIC evaluates ``1+2`` itself.
+
+Call ``parse()`` first thing in ``start()``. It reads the arguments from the BASIC text, which is
+only valid during the ``SYS`` call::
+
+    %zeropage basicsafe
+    %launcher basic
+    %import textio
+    %import sysargs
+
+    main {
+        sub start() {
+            ubyte count = sysargs.parse()
+            txt.print_ub(count)
+            txt.nl()
+            if sysargs.is_string(0) {
+                txt.print("string argument")
+            } else {
+                txt.print_uw(sysargs.number(0))
+            }
+        }
+    }
+
+The routines are:
+
+- ``parse() -> ubyte``: reads the arguments and returns how many there are.
+- ``is_string(index) -> bool``: true when argument ``index`` is a quoted string.
+- ``number(index) -> uword``: the value of argument ``index`` (0 to 65535), for numeric arguments.
+- ``string(index) -> uword``: the address of argument ``index`` as a zero-terminated string, for
+  string arguments. The bytes are the characters as typed (PETSCII codes on the Commodore machines).
+
+Indexes run from 0 to ``count - 1``. At most 8 arguments are kept, and all strings together share a
+128 byte buffer; a string is cut short when the buffer is full.
+
+The library switches the BASIC ROM in while it parses, and restores the previous setting afterwards.
+Interrupts are off during that part on the Commander X16.
+
+Requirement: use ``%zeropage basicsafe`` on both targets. It keeps the compiler out of the BASIC
+text pointer (``$ee`` on the Commander X16, ``$7a`` on the C64) and out of BASIC's CHRGET code.
+
+This library is not available for the PET, C128 or other targets. Its ROM addresses
+(``CHKCOM``, ``FRMNUM``, ``GETADR``, the text pointer) are specific to the C64 and Commander X16 BASIC
+ROMs.
 
 
 syslib
@@ -2251,6 +2315,41 @@ miscellaneous
     busy wait till the raster position has reached the bottom screen border (approximately)
     can be used to avoid screen flicker/tearing when updating screen contents.
     note: a more accurate way to do this is by using a raster irq handler instead.
+
+
+endian handling
+~~~~~~~~~~~~~~~
+.. index:: pair: Libraries; endian handling
+
+These helpers read or convert values with an explicitly chosen byte order,
+independent of the target's native order (6502-based targets and the virtual
+machine are little-endian, the m68k targets are big-endian). Useful for file
+formats and network data.
+
+``bswap16 (value) -> uword``
+    Swaps the two bytes of a 16-bit value.
+
+``bswap32 (value) -> long``
+    Reverses all four bytes of a 32-bit value.
+
+``read_le_uword (address) -> uword`` and ``read_be_uword (address) -> uword``
+    Read a 16-bit value from memory in little-endian or big-endian byte order.
+    These use byte accesses only, so unlike ``peekw`` they also work on odd addresses.
+
+``read_le_long (address) -> long`` and ``read_be_long (address) -> long``
+    Read a 32-bit value from memory in little-endian or big-endian byte order.
+    These use byte accesses only, so unlike ``peekl`` they also work on odd addresses.
+
+``bswap16_array (address, count)``
+    Swaps the bytes of ``count`` 16-bit words in place.
+    Note: on m68k targets the address must be word-aligned (even).
+
+``bswap32_array (address, count)``
+    Reverses the bytes of ``count`` 32-bit longs in place.
+    Note: on m68k targets the address must be word-aligned (even).
+
+To write a value in a specific byte order, combine ``bswap16``/``bswap32``
+with the regular ``pokew``/``pokel`` builtins.
 
 
 processor status flags

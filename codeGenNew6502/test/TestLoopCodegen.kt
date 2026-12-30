@@ -72,4 +72,30 @@ class TestLoopCodegen : FunSpec({
         lines.any { it.startsWith("p8_label_gen_1_counter  .word") } shouldBe true
         lines.any { it.startsWith("dec  p8_label_gen_1_counter+1") } shouldBe true
     }
+
+    test("IRLoopChunk uses a word counter variable for trip counts above 256") {
+        val body = IRCodeChunk(null, null).also {
+            it += IRInstructions.memoryOp(Opcode.INCM, IRDataType.BYTE, IRMemory.direct("p8b_main.p8v_sum"))
+        }
+        val loop = IRLoopChunk("p8_label_gen_1", 1000, mutableListOf(body))
+        val lines = generateAsmForLoop(loop)
+        // the low byte counts down first, so the high byte starts one higher: 1000+256
+        lines.any { it.startsWith("lda  #<1256") } shouldBe true
+        lines.any { it.startsWith("lda  #>1256") } shouldBe true
+        lines.any { it.startsWith("dec  p8_label_gen_1_counter+1") } shouldBe true
+        lines.any { it.contains("#1000") } shouldBe false
+        lines.any { it.contains("truncated to byte") } shouldBe false
+    }
+
+    test("IRLoopChunk supports trip 65536 with a 16-bit counter") {
+        val body = IRCodeChunk(null, null).also {
+            it += IRInstructions.memoryOp(Opcode.INCM, IRDataType.BYTE, IRMemory.direct("p8b_main.p8v_sum"))
+        }
+        val loop = IRLoopChunk("p8_label_gen_1", 65536, mutableListOf(body))
+        val lines = generateAsmForLoop(loop)
+        lines.any { it.startsWith("lda  #<0") } shouldBe true
+        lines.any { it.startsWith("lda  #>0") } shouldBe true
+        lines.any { it.contains("#65536") } shouldBe false
+        lines.any { it.contains("truncated to byte") } shouldBe false
+    }
 })

@@ -8,6 +8,9 @@ import io.kotest.matchers.shouldBe
 import io.kotest.matchers.shouldNotBe
 import prog8.code.ast.PtFunctionCall
 import prog8.code.ast.walkAst
+import io.kotest.matchers.string.shouldContain
+import io.kotest.matchers.string.shouldNotContain
+import prog8.code.target.Amiga1200Target
 import prog8.code.target.Amiga500Target
 import prog8.code.target.Qemu68kTarget
 import prog8.code.target.VMTarget
@@ -17,6 +20,13 @@ import prog8tests.helpers.compileText
 class TestM68k : FunSpec({
 
     val outputDir = tempdir().toPath()
+
+    fun subAsm(asm: String, label: String): List<String> {
+        val start = asm.indexOf("; ---- Subroutine: $label")
+        val end = asm.indexOf("; End of subroutine: $label")
+        check(start >= 0 && end > start) { "missing subroutine $label in assembly" }
+        return asm.substring(start, end).lines().map { it.substringBefore(';').trim() }
+    }
 
     test("void subroutine returning the result of a void function call compiles") {
         // Regression test: "return voidfunc(args)" inside a void subroutine is valid Prog8.
@@ -418,6 +428,45 @@ main {
         compileText(Qemu68kTarget(), false, src, outputDir, writeAssembly = false) shouldNotBe null
     }
 
+    test("pointer indexed load and store use indexed indirect memory on m68k") {
+        val src = """
+            main {
+                uword[8] @shared values = [1,2,3,4,5,6,7,8]
+                uword @shared result
+                sub get(^^uword p, uword i) -> uword {
+                    return p[i]
+                }
+                sub put(^^uword p, uword i, uword v) {
+                    p[i] = v
+                }
+                sub start() {
+                    uword i
+                    i = 3
+                    result = get(&values, i)
+                    put(&values, i, result + 1)
+                }
+            }"""
+        for (target in listOf(Qemu68kTarget(), Amiga500Target())) {
+            val compiled = compileText(target, optimize = true, src, outputDir, writeAssembly = true, assemble = false)
+            compiled shouldNotBe null
+            val res = compiled!!
+            val p8ir = res.compilationOptions.outputDir.resolve("${res.compilerAst.name}.p8ir").toFile().readText()
+            val loadPattern = Regex("""loadi\.w r\d+\.w,\[r\d+\.p\+r\d+\.w\*2]""")
+            val storePattern = Regex("""storei\.w r\d+\.w,\[r\d+\.p\+r\d+\.w\*2]""")
+            loadPattern.containsMatchIn(p8ir) shouldBe true
+            storePattern.containsMatchIn(p8ir) shouldBe true
+
+            val asm = res.compilationOptions.outputDir.resolve("${res.compilerAst.name}.asm").toFile().readText()
+            val lines = asm.lines().map { it.trim() }
+            if (target is Qemu68kTarget) {
+                lines.any { it.contains(".l*2)") } shouldBe true
+            } else {
+                lines.any { it.matches(Regex("""add\.l\s+d\d+,d\d+""")) } shouldBe true
+                lines.any { it.contains(",d0.l)") } shouldBe true
+            }
+        }
+    }
+
     test("pointer post-increment fuses to (a0)+ on qemu68k") {
         // #3.6: loadm+loadi+incm and loadm+storei+incm on same pointer variable
         // should fuse to loadp_inc/storep_inc and lower to m68k (a0)+
@@ -446,8 +495,8 @@ main {
         val optimized = resOpt!!
         val p8ir = optimized.compilationOptions.outputDir.resolve("${optimized.compilerAst.name}.p8ir").toFile().readText()
         // check that the optimized IR uses the fused ops (single type specifier, no second type field)
-        (p8ir.contains("loadp_inc.b") || p8ir.contains("loadp_inc")) shouldBe true
-        (p8ir.contains("storep_inc.b") || p8ir.contains("storep_inc")) shouldBe true
+        p8ir.contains("loadp_inc.b") shouldBe true
+        p8ir.contains("storep_inc.b") shouldBe true
         // and that the m68k assembly uses post-increment addressing (a0)+
         val asm = optimized.compilationOptions.outputDir.resolve("${optimized.compilerAst.name}.asm").toFile().readText()
         val lines = asm.lines().map { it.trim() }
@@ -455,6 +504,69 @@ main {
         // cx16 must still compile (fallback lowers loadp_inc to $22 indirect + inc)
         val resCx16 = compileText(prog8.code.target.Cx16Target(), optimize = true, src, outputDir, writeAssembly = true, assemble = false)
         resCx16 shouldNotBe null
+    }
+
+    test("pointer pre-decrement fuses to -(a0) on qemu68k") {
+        // #5.5: decm+loadm+loadi and decm+loadm+storei on same pointer variable
+        // should fuse to loadp_dec/storep_dec and lower to m68k -(a0)
+        val src = """
+            main {
+                sub start() {
+                    ubyte[4] @shared src = [1,2,3,4]
+                    ubyte[4] @shared dst = [0,0,0,0]
+                    pointer pSrc = &src
+                    pointer pDst = &dst
+                    ubyte i
+                    for i in 0 to 3 {
+                        pSrc--
+                        pDst--
+                        @(pDst) = @(pSrc)
+                    }
+                    ubyte @shared dummy = dst[0]
+                }
+            }"""
+        // without optimization the peephole is disabled, so no pre-dec fusion
+        val resNoOpt = compileText(Qemu68kTarget(), optimize = false, src, outputDir, writeAssembly = true, assemble = false)
+        resNoOpt shouldNotBe null
+        // with optimization the IR should contain the new pre-dec ops
+        val resOpt = compileText(Qemu68kTarget(), optimize = true, src, outputDir, writeAssembly = true, assemble = false)
+        resOpt shouldNotBe null
+        val optimized = resOpt!!
+        val p8ir = optimized.compilationOptions.outputDir.resolve("${optimized.compilerAst.name}.p8ir").toFile().readText()
+        p8ir.contains("loadp_dec.b") shouldBe true
+        p8ir.contains("storep_dec.b") shouldBe true
+        // and that the m68k assembly uses pre-decrement addressing -(a0)
+        val asm = optimized.compilationOptions.outputDir.resolve("${optimized.compilerAst.name}.asm").toFile().readText()
+        val lines = asm.lines().map { it.trim() }
+        lines.any { it.contains("-(a0)") } shouldBe true
+        // cx16 must still compile (fallback lowers loadp_dec to decrement + $22 indirect)
+        val resCx16 = compileText(prog8.code.target.Cx16Target(), optimize = true, src, outputDir, writeAssembly = true, assemble = false)
+        resCx16 shouldNotBe null
+    }
+
+    test("typed word pointer pre-decrement fuses subim to -(a0) on qemu68k") {
+        val src = """
+            main {
+                sub start() {
+                    uword[4] @shared src = [1,2,3,4]
+                    uword[4] @shared dst = [0,0,0,0]
+                    ^^uword pSrc = &src
+                    ^^uword pDst = &dst
+                    uword @shared x
+                    pSrc--
+                    x = pSrc^^
+                    pDst--
+                    pDst^^ = x
+                }
+            }"""
+        val resOpt = compileText(Qemu68kTarget(), optimize = true, src, outputDir, writeAssembly = true, assemble = false)
+        resOpt shouldNotBe null
+        val optimized = resOpt!!
+        val p8ir = optimized.compilationOptions.outputDir.resolve("${optimized.compilerAst.name}.p8ir").toFile().readText()
+        p8ir.contains("loadp_dec.w") shouldBe true
+        p8ir.contains("storep_dec.w") shouldBe true
+        val asm = optimized.compilationOptions.outputDir.resolve("${optimized.compilerAst.name}.asm").toFile().readText()
+        asm.lines().any { it.trim().contains("-(a0)") } shouldBe true
     }
 
     test("struct and union type symbols are emitted for inline asm on m68k") {
@@ -764,9 +876,13 @@ main {
             lines.count { it == "move.l  a5,-(sp)" } shouldBe 1
             lines.count { it == "move.l  (sp)+,a5" } shouldBe 1
         }
-        // its Prog8 caller and everything above it keep their stack frames
+        // its Prog8 caller passes both parameters in registers and has no locals, so it needs no frame
         asm.contains("; ---- Subroutine: p8b_adpcm.p8s_decode_block_stereo ----") shouldBe true
-        asm.contains("link  a5,#") shouldBe true
+        val stereo = asm.substring(
+            asm.indexOf("p8b_adpcm.p8s_decode_block_stereo:"),
+            asm.indexOf("; End of subroutine: p8b_adpcm.p8s_decode_block_stereo")
+        )
+        stereo.lines().none { it.trim().startsWith("link  a5") } shouldBe true
     }
 
     test("containment check on arrays larger than 255 elements uses word-length counter") {
@@ -1020,8 +1136,9 @@ main {
             val ir = result!!.compilationOptions.outputDir.resolve("${result.compilerAst.name}.p8ir").toFile().readText()
             val sub = ir.substring(ir.indexOf("<SUB NAME=\"p8b_main.p8s_compare\""), ir.indexOf("</SUB>", ir.indexOf("<SUB NAME=\"p8b_main.p8s_compare\"")))
                 .lines().map { it.trim() }
-            val paramLoad = Regex("""loadm\.f (fr\d+)\.f,\[frame:\d+]""")
-            val promoted = sub.mapNotNull { paramLoad.matchEntire(it)?.groupValues?.get(1) }.toSet()
+            // a parameter arrives in a frame slot, or in FP0/FP1 for the first two floats
+            val paramLoad = Regex("""(?:loadm\.f (fr\d+)\.f,\[frame:\d+]|loadhr\.f (fr\d+)\.f,s\d+\.f)""")
+            val promoted = sub.mapNotNull { line -> paramLoad.matchEntire(line)?.groupValues?.drop(1)?.first { it.isNotEmpty() } }.toSet()
             withClue("optimize=$optimize") {
                 promoted.size shouldBe 2
                 // the parameters are never assigned, so nothing else may write their vregs
@@ -1030,5 +1147,203 @@ main {
                 writes.filter { it in promoted } shouldBe emptyList()
             }
         }
+    }
+
+    test("register argument passing uses d0/d1 and a0/a1 with remaining arguments on the stack") {
+        val src = $$"""
+main {
+    sub add2(ubyte a, ubyte b) -> ubyte { return a + b }
+    sub mix4(ubyte a, ubyte b, ubyte c, ubyte d) -> ubyte { return a + b + c + d }
+    sub ptrs(^^ubyte p, ^^ubyte q, ^^ubyte r) -> ubyte { return p[0] + q[0] + r[0] }
+    sub start() {
+        ubyte x = add2(1, 2)
+        ubyte y = mix4(1, 2, 3, 4)
+        ^^ubyte p = $c000
+        ^^ubyte q = $c001
+        ^^ubyte r = $c002
+        ubyte z = ptrs(p, q, r)
+        if x + y + z == 0
+            x = 1
+    }
+}
+"""
+        val result = compileText(Amiga500Target(), optimize = false, src, outputDir, writeAssembly = true, assemble = false)
+        result shouldNotBe null
+        val asm = result!!.compilationOptions.outputDir.resolve("${result.compilerAst.name}.asm").toFile().readText()
+
+        val add2 = subAsm(asm, "p8b_main.p8s_add2")
+        add2.none { it.startsWith("link ") || it.startsWith("unlk") } shouldBe true
+        add2.any { it.startsWith("move") && Regex("""\bd0,""").containsMatchIn(it) } shouldBe true
+        add2.any { it.startsWith("move") && Regex("""\bd1,""").containsMatchIn(it) } shouldBe true
+
+        val mix4 = subAsm(asm, "p8b_main.p8s_mix4")
+        mix4.any { it == "link  a5,#0" } shouldBe true
+        mix4.any { it.contains("10(a5)") } shouldBe true
+        mix4.any { it.contains("8(a5)") } shouldBe true
+        mix4.any { it.startsWith("move") && Regex("""\bd0,""").containsMatchIn(it) } shouldBe true
+        mix4.any { it.startsWith("move") && Regex("""\bd1,""").containsMatchIn(it) } shouldBe true
+
+        val ptrs = subAsm(asm, "p8b_main.p8s_ptrs")
+        ptrs.any { it.startsWith("move") && Regex("""\ba0,""").containsMatchIn(it) } shouldBe true
+        ptrs.any { it.startsWith("move") && Regex("""\ba1,""").containsMatchIn(it) } shouldBe true
+        ptrs.any { it.contains("8(a5)") } shouldBe true
+        ptrs.none { it.contains("10(a5)") || it.contains("12(a5)") } shouldBe true
+
+        val start = subAsm(asm, "p8b_main.p8s_start")
+        start.count { it.contains(",-(sp)") && !it.startsWith("movem") } shouldBe 3   // c/d of mix4 and r of ptrs
+        start.count { it == "addq.l  #4,sp" } shouldBe 2
+        start.any { it == "moveq  #1,d0" } shouldBe true
+        start.any { it == "moveq  #2,d1" } shouldBe true
+        start.any { it.startsWith("movea.l") && it.endsWith(",a0") } shouldBe true
+        start.any { it.startsWith("movea.l") && it.endsWith(",a1") } shouldBe true
+    }
+
+    test("register argument passing uses fp0/fp1 with remaining float arguments on the stack") {
+        val src = """
+%option enable_floats
+main {
+    sub floats(float a, float b, float c) -> float {
+        return a + b + c
+    }
+    sub start() {
+        float a = 1.5
+        float b = 2.5
+        float c = 3.0
+        float r = floats(a, b, c)
+        if r < 0.0
+            r = 0.0
+    }
+}
+"""
+        val result = compileText(Amiga500Target(), optimize = false, src, outputDir, writeAssembly = true, assemble = false)
+        result shouldNotBe null
+        val asm = result!!.compilationOptions.outputDir.resolve("${result.compilerAst.name}.asm").toFile().readText()
+
+        val floats = subAsm(asm, "p8b_main.p8s_floats")
+        floats.any { Regex("""fmove(?:\.s)?\s+fp0,""").containsMatchIn(it) } shouldBe true
+        floats.any { Regex("""fmove(?:\.s)?\s+fp1,""").containsMatchIn(it) } shouldBe true
+        floats.any { it.contains("8(a5)") } shouldBe true
+        floats.none { it.contains("10(a5)") || it.contains("12(a5)") } shouldBe true
+
+        val start = subAsm(asm, "p8b_main.p8s_start")
+        start.any { it.startsWith("fmove") && it.endsWith(",fp0") } shouldBe true
+        start.any { it.startsWith("fmove") && it.endsWith(",fp1") } shouldBe true
+        start.count { it.startsWith("fmove.s") && it.contains(",-(sp)") } shouldBe 1
+        start.any { it == "addq.l  #4,sp" } shouldBe true
+    }
+
+    test("initialized module pointer variables get 4 aligned bytes in m68k data section") {
+        // Regression test: typed pointers used to fall into the 1-byte 'dc.b 0' fallback in
+        // emitInitializedVariable, corrupting adjacent variables via 32-bit move.l accesses.
+        val src = $$"""
+main {
+    ^^ubyte cursor = $e47c
+    ^^uword wptr = $1234
+    ^^ubyte @zp zptr = 0
+    str name = "        "
+    ubyte after = 7
+    ^^ubyte bssptr
+    pointer generic = $4321
+
+    sub start() {
+        cursor = $e47c
+        wptr = 1
+        zptr = 2
+        after = name[0]
+        name[0] = 0
+        bssptr = cursor
+        generic = 99
+        if after == 0
+            sys.exit(1)
+        sys.exit(0)
+    }
+}
+"""
+        for(target in listOf(Amiga500Target(), Qemu68kTarget())) {
+            val result = compileText(target, optimize = false, src, outputDir, writeAssembly = true, assemble = false)
+            result shouldNotBe null
+            val asm = result!!.compilationOptions.outputDir.resolve("${result.compilerAst.name}.asm").toFile().readText()
+            val lines = asm.lines().map { it.substringBefore(';').trim() }
+
+            val expectedData = mapOf(
+                "p8b_main.p8v_cursor:" to "dc.l  58492",
+                "p8b_main.p8v_wptr:" to "dc.l  4660",
+                "p8b_main.p8v_zptr:" to "dc.l  0",
+                "p8b_main.p8v_generic:" to "dc.l  17185"
+            )
+            for((label, dc) in expectedData) {
+                val idx = lines.indexOf(label)
+                (idx >= 1) shouldBe true
+                lines[idx - 1] shouldBe "align  4"
+                lines[idx + 1] shouldBe dc
+            }
+
+            val bssIdx = lines.indexOf("p8b_main.p8v_bssptr:")
+            (bssIdx >= 0) shouldBe true
+            lines[bssIdx + 1] shouldBe "ds.b  4"
+
+            val nameIdx = lines.indexOf("p8b_main.p8v_name:")
+            (nameIdx >= 0) shouldBe true
+            lines[nameIdx + 1].startsWith("dc.b  32,") shouldBe true
+        }
+    }
+
+    test("status flag save/restore is a clean compile error on the 68000 instead of a crash") {
+        val src = """
+main {
+  extsub 5000 = carryflag() -> bool @Pc, bool @Pn, bool @Pv, bool @Pz
+  sub start() {
+    bool @shared a, b, c, d
+    a, b, c, d = carryflag()
+  }
+}
+"""
+        val errors = ErrorReporterForTests()
+        compileText(Amiga500Target(), true, src, outputDir, errors = errors, assemble = false) shouldBe null
+        errors.errors.any { it.contains("68000 cpu cannot save/restore the status bits") } shouldBe true
+
+        for (target in listOf(Amiga1200Target(), Qemu68kTarget())) {
+            compileText(target, true, src, outputDir, assemble = false) shouldNotBe null
+        }
+    }
+
+    test("amiga500 subroutine calling an unknown extsub does not save FPU registers") {
+        // The conservative callee-save for an unknown extsub must not include fp2-fp7 when the
+        // program has no float code: that would emit 68881 instructions a plain 68000 can't run.
+        val src = """
+main {
+  extsub 5000 = carryflag() -> bool @Pc
+  sub start() {
+    bool @shared b
+    b = carryflag() == false
+    if carryflag() == false {
+      b = true
+    }
+  }
+}
+"""
+        val result = compileText(Amiga500Target(), true, src, outputDir, writeAssembly = true, assemble = false)
+        result shouldNotBe null
+        val asm = result!!.compilationOptions.outputDir.resolve("${result.compilerAst.name}.asm").toFile().readText()
+        asm shouldNotContain "fmovem"
+        asm shouldNotContain "fmove"
+    }
+
+    test("amiga500 program with float code is assembled with the FPU enabled") {
+        val src = """
+main {
+  struct S { bool b  float f }
+  sub start() {
+    S @shared inst
+    inst.b = true
+    inst.f = 1.5
+  }
+}
+"""
+        val result = compileText(Amiga500Target(), true, src, outputDir, writeAssembly = true, assemble = false)
+        result shouldNotBe null
+        val asm = result!!.compilationOptions.outputDir.resolve("${result.compilerAst.name}.asm").toFile().readText()
+        asm shouldContain "-m68881"
+        asm shouldContain "fmove"
     }
 })

@@ -224,7 +224,7 @@ class TypecastsAdder(val program: Program, val options: CompilationOptions, val 
                     // don't do this for pointer - pointer, that has its own semantics
                     if(leftDt.isPointer && rightDt.isPointer)
                         return noModifications
-                    val (commonDt, toFix) = BinaryExpression.commonDatatype(leftDt.getOrUndef(), rightDt.getOrUndef(), expr.left, expr.right)
+                    val [commonDt, toFix] = BinaryExpression.commonDatatype(leftDt.getOrUndef(), rightDt.getOrUndef(), expr.left, expr.right)
                     if(toFix!=null) {
                         if(commonDt.isBool) {
                             // don't automatically cast to bool
@@ -246,6 +246,14 @@ class TypecastsAdder(val program: Program, val options: CompilationOptions, val 
                  if(expr.operator in ComparisonOperators) {
                     val pointerNumericType = options.compTarget.pointerType
                     val pointerNumericBasetype = options.compTarget.pointerBaseType
+                    // on 32-bit pointer targets, comparing a pointer with a uword value requires an explicit
+                    // typecast; leave the operands alone so the checker reports it instead of widening both
+                    if(options.compTarget.POINTER_MEM_SIZE > 2u) {
+                        val leftIsWordValue = leftDt.isUnsignedWord && expr.left !is NumericLiteral
+                        val rightIsWordValue = rightDt.isUnsignedWord && expr.right !is NumericLiteral
+                        if(leftDt.isPointer && rightIsWordValue || rightDt.isPointer && leftIsWordValue)
+                            return noModifications
+                    }
                     val modifications = mutableListOf<AstModification>()
                     // with 8-byte pointers the signed integers aren't implicitly a uquad, but are compared with an address as one
                     fun castsToPointerNumericType(dt: InferredTypes.InferredType) = dt.getOrUndef().base != pointerNumericBasetype &&
@@ -452,8 +460,8 @@ class TypecastsAdder(val program: Program, val options: CompilationOptions, val 
             return noModifications
 
         val modifications = mutableListOf<AstModification>()
-        for((index, pair) in returnStmt.values.zip(subroutine.returntypes).withIndex()) {
-            val (returnValue, subReturnType) = pair
+        for([index, pair] in returnStmt.values.zip(subroutine.returntypes).withIndex()) {
+            val [returnValue, subReturnType] = pair
             val returnDt = returnValue.inferType(program)
             if(!(returnDt istype subReturnType) && returnValue is NumericLiteral) {
                 // see if we might change the returnvalue into the expected type
@@ -529,7 +537,7 @@ class TypecastsAdder(val program: Program, val options: CompilationOptions, val 
         // Arrays can contain booleans, numbers, or address-ofs.
         // if there is an identifier here (that is of a pass-by-reference type), take its address explicitly.
 
-        for((index, elt) in array.value.withIndex()) {
+        for([index, elt] in array.value.withIndex()) {
             if (elt is IdentifierReference) {
                 val eltType = elt.inferType(program)
                 val tgt = elt.targetStatement()
@@ -567,7 +575,7 @@ class TypecastsAdder(val program: Program, val options: CompilationOptions, val 
                 )
             }
 
-            val (commonDt, toFix) = BinaryExpression.commonDatatype(
+            val [commonDt, toFix] = BinaryExpression.commonDatatype(
                 trueDt.getOrUndef(),
                 falseDt.getOrUndef(),
                 ifExpr.truevalue,
@@ -709,7 +717,7 @@ class TypecastsAdder(val program: Program, val options: CompilationOptions, val 
                 return modifications
         }
 
-        val (commonDt, toChange) = BinaryExpression.commonDatatype(fromDt, toDt, range.from, range.to)
+        val [commonDt, toChange] = BinaryExpression.commonDatatype(fromDt, toDt, range.from, range.to)
         if(toChange!=null)
             addTypecastOrCastedValueModification(modifications, toChange, commonDt, range)
 
@@ -830,7 +838,10 @@ class TypecastsAdder(val program: Program, val options: CompilationOptions, val 
                     } else if(targetDt.isBool) {
                         addTypecastOrCastedValueModification(modifications, it.second, DataType.BOOL, parent)
                     } else if(!targetDt.isIterable && argDt isAssignableTo targetDt) {
-                        if(!argDt.isString || !holdsAddress(targetDt))
+                        // a pointer value must not be narrowed into a word-width parameter on 32-bit-pointer
+                        // targets: leave it uncoerced so argument type verification reports a mismatch instead
+                        if(!(argDt.isPointer && targetDt.isUnsignedWord && options.compTarget.POINTER_MEM_SIZE > 2u)
+                            && (!argDt.isString || !holdsAddress(targetDt)))
                             addTypecastOrCastedValueModification(modifications, it.second, targetDt, parent)
                     }
                 }
@@ -884,6 +895,9 @@ class TypecastsAdder(val program: Program, val options: CompilationOptions, val 
             return
         if(requiredType.isBool)
             return // don't allow any implicit cast to bool
+
+        if(requiredType.isUnsignedWord && options.compTarget.POINTER_MEM_SIZE > 2u && (sourceDt.isPassByRef || sourceDt.isPointer))
+            return
 
         // uwords are allowed to be assigned to pointers without a cast
         if(requiredType.isPointer && sourceDt.isUnsignedWord) {

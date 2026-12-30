@@ -2,7 +2,12 @@ package prog8.codegen.m68k
 
 import prog8.intermediate.*
 
-internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore: Boolean = false, nextInstruction: IRInstruction? = null) {
+internal fun AsmGen.translateLoadStore(
+    insn: IRInstruction,
+    suppressRegfileStore: Boolean = false,
+    nextInstruction: IRInstruction? = null,
+    storedImmediate: Int? = null
+) {
     val type = insn.type ?: IRDataType.BYTE
 
     if (type == IRDataType.FLOAT) {
@@ -37,6 +42,8 @@ internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore
                     invalidateD0CacheForSlot(dst)
                 }
                 is ImmediateOperand.SymbolAddress -> {
+                    if (suppressRegfileStore)
+                        return
                     val resolved = resolveSymbolRef(value.symbol)
                     val symOff = if (value.offset != 0) "$resolved+${value.offset}" else resolved
                     emitMoveToIntRegister("#$symOff", dst, type)
@@ -47,6 +54,7 @@ internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore
         }
 
         Opcode.LOADM -> {
+            if (suppressRegfileStore) return
             val dst = insn.requireIntDest().intNumber
             val target = resolveMemory(insn.requireMemory())
             emitLine("move$s  $target, ${operand(dst)}")
@@ -61,6 +69,7 @@ internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore
         }
 
         Opcode.LOADX, Opcode.LOADI -> {
+            if (suppressRegfileStore) return
             val dst = insn.requireIntDest().intNumber
             val source = resolveMemory(insn.requireMemory())
             emitMoveToIntRegister(source, dst, type)
@@ -69,22 +78,35 @@ internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore
 
         Opcode.LOADMZ -> {
             val dst = insn.requireIntDest().intNumber
-            val target = resolveMemory(insn.requireMemory())
+            val memory = insn.requireMemory()
+            val target = resolveMemory(memory)
             when (type) {
                 IRDataType.BYTE -> {
                     if (isDeadExtendBeforeShift(insn, nextInstruction)) {
                         emitMoveToIntRegister(target, dst, IRDataType.BYTE)
                     } else {
-                        emitLoadD0ZeroExtendedFromAddress(target, IRDataType.BYTE)
-                        emitStoreD0(dst, IRDataType.WORD)
+                        val direct = directExtendedDest(dst, memory)
+                        if (direct != null) {
+                            emitDirectExtendedLoad(target, direct, IRDataType.BYTE, IRDataType.WORD, signed = false)
+                            invalidateD0CacheForSlot(dst)
+                        } else {
+                            emitLoadD0ZeroExtendedFromAddress(target, IRDataType.BYTE)
+                            emitStoreD0(dst, IRDataType.WORD)
+                        }
                     }
                 }
                 IRDataType.WORD -> {
                     if (isDeadExtendBeforeShift(insn, nextInstruction)) {
                         emitMoveToIntRegister(target, dst, IRDataType.WORD)
                     } else {
-                        emitLoadD0ZeroExtendedFromAddress(target, IRDataType.WORD)
-                        emitStoreD0(dst, IRDataType.LONG)
+                        val direct = directExtendedDest(dst, memory)
+                        if (direct != null) {
+                            emitDirectExtendedLoad(target, direct, IRDataType.WORD, IRDataType.LONG, signed = false)
+                            invalidateD0CacheForSlot(dst)
+                        } else {
+                            emitLoadD0ZeroExtendedFromAddress(target, IRDataType.WORD)
+                            emitStoreD0(dst, IRDataType.LONG)
+                        }
                     }
                 }
                 else -> error("LOADMZ of unsupported type $type")
@@ -93,24 +115,37 @@ internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore
 
         Opcode.LOADMS -> {
             val dst = insn.requireIntDest().intNumber
-            val target = resolveMemory(insn.requireMemory())
+            val memory = insn.requireMemory()
+            val target = resolveMemory(memory)
             when (type) {
                 IRDataType.BYTE -> {
                     if (isDeadExtendBeforeShift(insn, nextInstruction)) {
                         emitMoveToIntRegister(target, dst, IRDataType.BYTE)
                     } else {
-                        emitLoadD0FromAddress(target, IRDataType.BYTE)
-                        emitLine("ext.w   d0")
-                        emitStoreD0(dst, IRDataType.WORD)
+                        val direct = directExtendedDest(dst, memory)
+                        if (direct != null) {
+                            emitDirectExtendedLoad(target, direct, IRDataType.BYTE, IRDataType.WORD, signed = true)
+                            invalidateD0CacheForSlot(dst)
+                        } else {
+                            emitLoadD0FromAddress(target, IRDataType.BYTE)
+                            emitLine("ext.w   d0")
+                            emitStoreD0(dst, IRDataType.WORD)
+                        }
                     }
                 }
                 IRDataType.WORD -> {
                     if (isDeadExtendBeforeShift(insn, nextInstruction)) {
                         emitMoveToIntRegister(target, dst, IRDataType.WORD)
                     } else {
-                        emitLoadD0FromAddress(target, IRDataType.WORD)
-                        emitLine("ext.l   d0")
-                        emitStoreD0(dst, IRDataType.LONG)
+                        val direct = directExtendedDest(dst, memory)
+                        if (direct != null) {
+                            emitDirectExtendedLoad(target, direct, IRDataType.WORD, IRDataType.LONG, signed = true)
+                            invalidateD0CacheForSlot(dst)
+                        } else {
+                            emitLoadD0FromAddress(target, IRDataType.WORD)
+                            emitLine("ext.l   d0")
+                            emitStoreD0(dst, IRDataType.LONG)
+                        }
                     }
                 }
                 else -> error("LOADMS of unsupported type $type")
@@ -119,30 +154,45 @@ internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore
 
         Opcode.LOADMZL -> {
             val dst = insn.requireIntDest().intNumber
-            val target = resolveMemory(insn.requireMemory())
+            val memory = insn.requireMemory()
+            val target = resolveMemory(memory)
             if (isDeadExtendBeforeShift(insn, nextInstruction)) {
                 emitMoveToIntRegister(target, dst, IRDataType.BYTE)
             } else {
-                emitLoadD0ZeroExtendedFromAddress(target, IRDataType.BYTE)
-                emitStoreD0(dst, IRDataType.LONG)
+                val direct = directExtendedDest(dst, memory)
+                if (direct != null) {
+                    emitDirectExtendedLoad(target, direct, IRDataType.BYTE, IRDataType.LONG, signed = false)
+                    invalidateD0CacheForSlot(dst)
+                } else {
+                    emitLoadD0ZeroExtendedFromAddress(target, IRDataType.BYTE)
+                    emitStoreD0(dst, IRDataType.LONG)
+                }
             }
         }
 
         Opcode.LOADMSL -> {
             val dst = insn.requireIntDest().intNumber
-            val target = resolveMemory(insn.requireMemory())
+            val memory = insn.requireMemory()
+            val target = resolveMemory(memory)
             if (isDeadExtendBeforeShift(insn, nextInstruction)) {
                 emitMoveToIntRegister(target, dst, IRDataType.BYTE)
             } else {
-                emitLoadD0FromAddress(target, IRDataType.BYTE)
-                emitSignExtendByteToLong(SCRATCH_D0)
-                emitStoreD0(dst, IRDataType.LONG)
+                val direct = directExtendedDest(dst, memory)
+                if (direct != null) {
+                    emitDirectExtendedLoad(target, direct, IRDataType.BYTE, IRDataType.LONG, signed = true)
+                    invalidateD0CacheForSlot(dst)
+                } else {
+                    emitLoadD0FromAddress(target, IRDataType.BYTE)
+                    emitSignExtendByteToLong(SCRATCH_D0)
+                    emitStoreD0(dst, IRDataType.LONG)
+                }
             }
         }
 
         Opcode.LOADIZ, Opcode.LOADIS, Opcode.LOADIZL, Opcode.LOADISL -> {
             val dst = insn.requireIntDest().intNumber
-            val source = resolveMemory(insn.requireMemory())
+            val memory = insn.requireMemory()
+            val source = resolveMemory(memory)
             val isSign = insn.opcode in setOf(Opcode.LOADIS, Opcode.LOADISL)
             val isLong = insn.opcode in setOf(Opcode.LOADIZL, Opcode.LOADISL)
             val srcType = if (isLong) IRDataType.BYTE else type
@@ -150,18 +200,24 @@ internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore
             if (isDeadExtendBeforeShift(insn, nextInstruction)) {
                 emitMoveToIntRegister(source, dst, srcType)
             } else {
-                if (isSign) {
-                    emitLoadD0FromAddress(source, srcType)
-                    if (srcType == IRDataType.BYTE && destType == IRDataType.LONG)
-                        emitSignExtendByteToLong(SCRATCH_D0)
-                    else {
-                        if (srcType == IRDataType.BYTE) emitLine("ext.w   d0")
-                        if (destType == IRDataType.LONG) emitLine("ext.l   d0")
-                    }
+                val direct = directExtendedDest(dst, memory)
+                if (direct != null) {
+                    emitDirectExtendedLoad(source, direct, srcType, destType, isSign)
+                    invalidateD0CacheForSlot(dst)
                 } else {
-                    emitLoadD0ZeroExtendedFromAddress(source, srcType)
+                    if (isSign) {
+                        emitLoadD0FromAddress(source, srcType)
+                        if (srcType == IRDataType.BYTE && destType == IRDataType.LONG)
+                            emitSignExtendByteToLong(SCRATCH_D0)
+                        else {
+                            if (srcType == IRDataType.BYTE) emitLine("ext.w   d0")
+                            if (destType == IRDataType.LONG) emitLine("ext.l   d0")
+                        }
+                    } else {
+                        emitLoadD0ZeroExtendedFromAddress(source, srcType)
+                    }
+                    emitStoreD0(dst, destType)
                 }
-                emitStoreD0(dst, destType)
             }
         }
 
@@ -175,9 +231,17 @@ internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore
         }
 
         Opcode.STOREM -> {
-            val src = insn.requireIntSourceA().intNumber
-            val target = resolveMemory(insn.requireMemory())
-            emitLine("move$s  ${operand(src)}, $target")
+            val memory = insn.requireMemory()
+            val target = resolveMemory(memory)
+            if (storedImmediate != null) {
+                if (storedImmediate == 0 && !memoryIsIOAddress(memory))
+                    emitLine("clr$s  $target")
+                else
+                    emitLine("move$s  #$storedImmediate, $target")
+            } else {
+                val src = insn.requireIntSourceA().intNumber
+                emitLine("move$s  ${operand(src)}, $target")
+            }
             invalidateD0CacheForAddress(target)
         }
 
@@ -194,11 +258,16 @@ internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore
         }
 
         Opcode.STOREX -> {
-            val value = insn.requireIntSourceA().intNumber
             val target = resolveMemory(insn.requireMemory())
-            // the indexed effective address uses a0/d0 as scratch, so stage the value in d1
-            emitLine("move$s  ${operand(value)}, $SCRATCH_D1")
-            emitLine("move$s  $SCRATCH_D1, $target")
+            if (storedImmediate != null) {
+                emitLine("move$s  #$storedImmediate, $target")
+                invalidateD0CacheForAddress(target)
+            } else {
+                val value = insn.requireIntSourceA().intNumber
+                // the indexed effective address uses a0/d0 as scratch, so stage the value in d1
+                emitLine("move$s  ${operand(value)}, $SCRATCH_D1")
+                emitLine("move$s  $SCRATCH_D1, $target")
+            }
         }
 
         Opcode.STOREZM, Opcode.STOREZI, Opcode.STOREZX -> {
@@ -221,9 +290,14 @@ internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore
         }
 
         Opcode.STOREI -> {
-            val value = insn.requireIntSourceA().intNumber
             val target = resolveMemory(insn.requireMemory())
-            emitLine("move$s  ${operand(value)}, $target")
+            if (storedImmediate != null) {
+                emitLine("move$s  #$storedImmediate, $target")
+                invalidateD0CacheForAddress(target)
+            } else {
+                val value = insn.requireIntSourceA().intNumber
+                emitLine("move$s  ${operand(value)}, $target")
+            }
         }
 
         Opcode.LOADP_INC -> {
@@ -247,7 +321,60 @@ internal fun AsmGen.translateLoadStore(insn: IRInstruction, suppressRegfileStore
             invalidateD0CacheForAddress(target)
         }
 
+        Opcode.LOADP_DEC -> {
+            val dst = insn.requireIntDest().intNumber
+            // a -= sizeof(type); r1 = *a
+            val target = resolveMemory(insn.requireMemory())
+            emitLine("move.l  $target, $SCRATCH_A0")
+            emitMoveToIntRegister("-($SCRATCH_A0)", dst, type)
+            emitLine("move.l  $SCRATCH_A0, $target")
+            invalidateD0CacheForSlot(dst)
+            invalidateD0CacheForAddress(target)
+        }
+
+        Opcode.STOREP_DEC -> {
+            val value = insn.requireIntSourceA().intNumber
+            // a -= sizeof(type); *a = r1
+            val target = resolveMemory(insn.requireMemory())
+            emitLine("move.l  $target, $SCRATCH_A0")
+            emitLine("move$s  ${operand(value)}, -($SCRATCH_A0)")
+            emitLine("move.l  $SCRATCH_A0, $target")
+            invalidateD0CacheForAddress(target)
+        }
+
         else -> error("Unknown load/store opcode: ${insn.opcode}")
+    }
+}
+
+private fun AsmGen.directExtendedDest(dst: Int, memory: MemoryReference): String? {
+    val phys = regAllocation[VirtualRegister.int(dst)] ?: return null
+    if (!phys.startsWith("d")) return null
+    // writing the destination before the indexed load would destroy an address it uses
+    if (memory is MemoryReference.Indexed && memory.index.registerNumber == dst) return null
+    if (memory is MemoryReference.IndirectIndexed &&
+        (memory.pointer.registerNumber == dst || memory.index.registerNumber == dst)) return null
+    return phys
+}
+
+private fun AsmGen.emitDirectExtendedLoad(
+    source: String,
+    dst: String,
+    sourceType: IRDataType,
+    resultType: IRDataType,
+    signed: Boolean
+) {
+    if (!signed) {
+        if (resultType != sourceType)
+            emitLine("moveq  #0, $dst")
+        emitLine("move${dtSuffix(sourceType)}  $source, $dst")
+    } else {
+        emitLine("move${dtSuffix(sourceType)}  $source, $dst")
+        when {
+            sourceType == IRDataType.BYTE && resultType == IRDataType.WORD -> emitLine("ext.w  $dst")
+            sourceType == IRDataType.BYTE && resultType == IRDataType.LONG -> emitSignExtendByteToLong(dst)
+            sourceType == IRDataType.WORD && resultType == IRDataType.LONG -> emitLine("ext.l  $dst")
+            else -> error("unsupported sign extension $sourceType -> $resultType")
+        }
     }
 }
 
@@ -268,7 +395,7 @@ private fun AsmGen.isDeadExtendBeforeShift(loadInsn: IRInstruction, nextInsn: IR
     val loadDest = loadInsn.dest?.registerNumber ?: return false
     if (nextInsn.dest?.registerNumber != loadDest) return false
 
-    val (sourceBits, resultBits) = when (loadInsn.opcode) {
+    val [sourceBits, resultBits] = when (loadInsn.opcode) {
         Opcode.LOADMZ, Opcode.LOADMS, Opcode.LOADIZ, Opcode.LOADIS -> when (loadInsn.type) {
             IRDataType.BYTE -> 8 to 16
             IRDataType.WORD -> 16 to 32
@@ -354,15 +481,11 @@ private fun AsmGen.translateFloatLoadStore(insn: IRInstruction, suppressRegfileS
         Opcode.LOADHR -> {
             val dst = insn.requireFloatDest().floatNumber
             val hwReg = m68kSlotRegister(insn.requireHardwareSlot().slot)
+            val dest = floatOperand(dst)
             // the vreg already lives in its slot register: no move needed.
-            if (floatOperand(dst) == hwReg)
+            if (dest == hwReg)
                 return
-            directFloatReg(dst)?.let { d ->
-                emitLine("fmove  $hwReg, $d")
-                return
-            }
-            emitLine("fmove  $hwReg, $FP_ACC")
-            emitLine("fmove.s  $FP_ACC, ${floatOperand(dst)}")
+            emitFmoveFloat(hwReg, dest)
         }
 
         Opcode.STOREM, Opcode.STOREX, Opcode.STOREI -> {

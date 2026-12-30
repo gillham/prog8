@@ -466,7 +466,7 @@ internal class ProgramAndVarsGen(
                 variable.initializationArrayValue.orEmpty().mapNotNull { (it as? StArrayElement.StructInstance)?.name }
             }
             .toSet()
-        val (instancesNoInit, initializedInstances) = symboltable.allStructInstances().partition {
+        val [instancesNoInit, initializedInstances] = symboltable.allStructInstances().partition {
             val structtype = symboltable.lookup(it.structName) as StStruct
             it.initialValues.isEmpty() || structtype.isUnion
         }
@@ -768,7 +768,7 @@ internal class ProgramAndVarsGen(
 
     private fun zeropagevars2asm(varNames: Set<String>) {
         val zpVariables = allocator.zeropageVars.filter { it.key in varNames }.toList().sortedBy { it.second.address }
-        for ((scopedName, zpvar) in zpVariables) {
+        for ([scopedName, zpvar] in zpVariables) {
             if (scopedName.startsWith("cx16.r"))
                 continue        // The 16 virtual registers of the cx16 are not actual variables in zp, they're memory mapped
             val variable = symboltable.flat.getValue(scopedName) as StStaticVariable
@@ -785,14 +785,14 @@ internal class ProgramAndVarsGen(
 
     private fun nonZpVariables2asm(variables: List<StStaticVariable>) {
         asmgen.out("")
-        val (varsNoInit, varsWithInit) = variables.partition { it.uninitialized }
+        val [varsNoInit, varsWithInit] = variables.partition { it.uninitialized }
         if(varsNoInit.isNotEmpty()) {
             asmgen.out("; non-zeropage variables")
-            val (dirty, clean) = varsNoInit.partition { it.dirty }
+            val [dirty, clean] = varsNoInit.partition { it.dirty }
 
             fun generate(section: String, variables: List<StStaticVariable>) {
                 asmgen.out("  .section $section")
-                val (notAligned, aligned) = variables.partition { it.align == 0u }
+                val [notAligned, aligned] = variables.partition { it.align == 0u }
                 notAligned.sortedWith(compareBy<StStaticVariable> { it.name }.thenBy { it.dt.base }).forEach {
                     uninitializedVariable2asm(it)
                 }
@@ -816,9 +816,9 @@ internal class ProgramAndVarsGen(
 
         if(varsWithInit.isNotEmpty()) {
             asmgen.out("; non-zeropage variables with init value")
-            val (stringvars, othervars) = varsWithInit.sortedBy { it.name }.partition { it.dt.isString }
-            val (notAlignedStrings, alignedStrings) = stringvars.partition { it.align==0u }
-            val (notAlignedOther, alignedOther) = othervars.partition { it.align==0u }
+            val [stringvars, othervars] = varsWithInit.sortedBy { it.name }.partition { it.dt.isString }
+            val [notAlignedStrings, alignedStrings] = stringvars.partition { it.align==0u }
+            val [notAlignedOther, alignedOther] = othervars.partition { it.align==0u }
             notAlignedStrings.forEach {
                 outputStringvar(
                     it.name,
@@ -1034,7 +1034,7 @@ internal class ProgramAndVarsGen(
                             continue
                         }
                         require(fieldValues.size==expandedFieldTypes.size) { "field count mismatch for $instanceName" }
-                        for((fieldType, fieldVal) in expandedFieldTypes.zip(fieldValues)) {
+                        for([fieldType, fieldVal] in expandedFieldTypes.zip(fieldValues)) {
                             when (fieldVal) {
                                 is StArrayElement.Number, is StArrayElement.BoolValue -> {
                                     val num = when (fieldVal) {
@@ -1042,14 +1042,12 @@ internal class ProgramAndVarsGen(
                                         is StArrayElement.BoolValue -> if (fieldVal.value) 1.0 else 0.0
                                     }
                                     when {
-                                        fieldType.isByteOrBool -> asmgen.out("  .byte  ${num.toInt()}")
-                                        fieldType.isWord -> asmgen.out("  .word  ${num.toInt()}")
-                                        fieldType.isLong -> asmgen.out("  .dword  ${num.toInt()}")
                                         fieldType.isFloat -> {
                                             val bytes = compTarget.getFloatAsmBytes(num)
                                             asmgen.out("  .byte  $bytes  ; float $num")
                                         }
-                                        fieldType.isPointer -> asmgen.out("  .word  ${num.toInt()}  ; pointer")
+                                        fieldType.isByteOrBool || fieldType.isWord || fieldType.isLong || fieldType.isPointer ->
+                                            asmgen.out("  ${asmTypeString(fieldType)}  ${num.toInt()}" + if(fieldType.isPointer) "  ; pointer" else "")
                                         else -> throw AssemblyError("unsupported struct field type $fieldType")
                                     }
                                 }

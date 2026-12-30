@@ -76,6 +76,14 @@ internal fun renumberVregsPerSubroutine(program: IRProgram): Map<VirtualRegister
                 if (newIns != ins) chunk.instructions[i] = newIns
             }
         }
+        if (sub.frameVregSlots.isNotEmpty()) {
+            sub.frameVregSlots = sub.frameVregSlots.mapKeys { (num, _) ->
+                val asInt = intMap[VirtualRegister.int(num)]
+                val asFloat = floatMap[VirtualRegister.float(num)]
+                require(asInt == null || asFloat == null) { "frame slot of vreg $num is ambiguous between int and float" }
+                (asInt ?: asFloat)?.num ?: num
+            }
+        }
     }
     program.wasPackingApplied = true
     val types = mutableMapOf<VirtualRegister, IRDataType>()

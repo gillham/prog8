@@ -80,6 +80,7 @@ The operands are written in the canonical slot order of the instruction's Opcode
     [main.items]    memory at a symbol (optionally [main.items+4])
     [$d020]         memory at a fixed address
     [r2.p+8]        memory pointed to by a register, with a displacement
+    [r2.p+8+r3.w*2] memory pointed to by a register, with a displacement and a scaled index
     [main.items+4+r2.w*2]     memory at symbol + displacement + index register * scale
     s10.w           cpu hardware register, addressed by calling convention slot
     main.label      a code location (branch/jump/call target), optionally main.label+4
@@ -109,6 +110,7 @@ loadhr      reg1, slot                - load cpu hardware register from calling 
 loadhfaczero       fpreg1             - load "cpu hardware register" fac0 into freg1.f
 loadhfacone        fpreg1             - load "cpu hardware register" fac1 into freg1.f
 loadp_inc   reg1,         address     - load reg1 with value in memory indirect via pointer variable at address, then post-increment the pointer variable by sizeof(type) (r1 = *a; a += sizeof(type), uses (a)+ on m68k)
+loadp_dec   reg1,         address     - decrement the pointer variable at address by sizeof(type), then load reg1 from memory indirect via that pointer (a -= sizeof(type); r1 = *a, uses -(An) on m68k)
 loadmz      reg1,         address     - load reg1 with the value at memory address, zero-extended (byte->word, or word->long)  (single step, fuses loadm + ext)
 loadms      reg1,         address     - load reg1 with the value at memory address, sign-extended (byte->word, or word->long)  (single step, fuses loadm + exts)
 loadmzl     reg1,         address     - load reg1 with the byte at memory address, zero-extended directly to long  (single step, fuses loadm + extl)
@@ -118,6 +120,7 @@ loadis      reg1, reg2,   value       - load reg1 with value in memory indirect 
 loadizl     reg1, reg2,   value       - load reg1 with byte in memory indirect (reg2 + offset), zero-extended directly to long
 loadisl     reg1, reg2,   value       - load reg1 with byte in memory indirect (reg2 + offset), sign-extended directly to long
 storep_inc  reg1,         address     - store reg1 to memory indirect via pointer variable at address, then post-increment the pointer variable by sizeof(type) (*a = r1; a += sizeof(type), uses (a)+ on m68k)
+storep_dec  reg1,         address     - decrement the pointer variable at address by sizeof(type), then store reg1 to memory indirect via that pointer (a -= sizeof(type); *a = r1, uses -(An) on m68k)
 storem      reg1,         address     - store reg1 at memory address
 storei      reg1, reg2,   value       - store reg1 in memory indirect, pointed to by reg2 + offsetvalue 0-65535 (often used to write a field from a pointer to a struct, or with offset=0 just straight to the pointer)
 storeim     value,        address     - store an immediate value (constant) at memory address (the constant goes in the value field, NOT via a register).
@@ -373,6 +376,8 @@ enum class Opcode {
     STOREHFACONE,
     LOADP_INC,
     STOREP_INC,
+    LOADP_DEC,
+    STOREP_DEC,
 
     JUMP,
     JUMPI,

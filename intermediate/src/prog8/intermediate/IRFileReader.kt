@@ -655,7 +655,35 @@ class IRFileReader {
         }
 
         require(reader.nextEvent().isEndElement)
+        attrs["VREGHINTS"]?.let { applyAllocationHints(sub, parseAllocationHints(it)) }
         return sub
+    }
+
+    /** parse the SUB VREGHINTS attribute: "r5:A,fr7:S", A for PREFER_ADDRESS and S for MUST_SPILL */
+    private fun parseAllocationHints(str: String): Map<VirtualRegister, AllocationHint> =
+        str.split(',').filter { it.isNotBlank() }.associate { entry ->
+            val [reg, code] = entry.split(':').takeIf { it.size == 2 } ?: throw IRParseException("invalid VREGHINTS entry: $entry")
+            val register = when {
+                reg.startsWith("fr") -> reg.drop(2).toIntOrNull()?.let { VirtualRegister.float(it) }
+                reg.startsWith("r") -> reg.drop(1).toIntOrNull()?.let { VirtualRegister.int(it) }
+                else -> null
+            } ?: throw IRParseException("invalid VREGHINTS entry: $entry")
+            val hint = when (code) {
+                "A" -> AllocationHint.PREFER_ADDRESS
+                "S" -> AllocationHint.MUST_SPILL
+                else -> throw IRParseException("invalid VREGHINTS entry: $entry")
+            }
+            register to hint
+        }
+
+    private fun applyAllocationHints(sub: IRSubroutine, hints: Map<VirtualRegister, AllocationHint>) {
+        fun hinted(op: RegisterOperand?) = op?.let { hints[it.register]?.let { hint -> it.copy(allocationHint = hint) } ?: it }
+        sub.forEachChunk { chunk ->
+            for (i in chunk.instructions.indices) {
+                val ins = chunk.instructions[i]
+                chunk.instructions[i] = ins.copy(dest = hinted(ins.dest), destB = hinted(ins.destB), srcA = hinted(ins.srcA), srcB = hinted(ins.srcB))
+            }
+        }
     }
 
     private fun parseParameters(reader: XMLEventReader): List<IRSubroutine.IRParam> {

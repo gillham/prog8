@@ -911,6 +911,58 @@ main {
         ifelse.condition shouldBe instanceOf<PtFunctionCall>()
     }
 
+    test("negated if condition with else introduced by optimizer or cleanup compiles") {
+        val xorSrc = """
+main {
+    sub start() {
+        bool @shared bx
+        if (bx xor true) == false {
+            bx = true
+        } else {
+            bx = false
+        }
+    }
+}"""
+        for (optimize in listOf(true, false)) {
+            compileText(C64Target(), optimize, xorSrc, outputDir, writeAssembly = true) shouldNotBe null
+            val result = compileText(VMTarget(), optimize, xorSrc, outputDir, writeAssembly = true)!!
+            val st = result.codegenAst!!.entrypoint()!!.children
+            val ifelse = st.find { it is PtIfElse } as PtIfElse
+            ifelse.hasElse() shouldBe true
+            (ifelse.condition is PtPrefix) shouldBe false
+        }
+
+        val eqFalseSrc = """
+main {
+    sub start() {
+        bool @shared bx
+        if bx == false {
+            bx = true
+        } else {
+            bx = false
+        }
+    }
+}"""
+        for (optimize in listOf(true, false)) {
+            compileText(C64Target(), optimize, eqFalseSrc, outputDir, writeAssembly = true) shouldNotBe null
+        }
+    }
+
+    test("negated if-expression condition introduced by optimizer compiles") {
+        val src = """
+main {
+    sub start() {
+        bool @shared bx
+        bool @shared by
+        by = if (bx xor true) == false then true else false
+    }
+}"""
+        for (optimize in listOf(true, false)) {
+            compileText(C64Target(), optimize, src, outputDir, writeAssembly = true) shouldNotBe null
+            compileText(VMTarget(), optimize, src, outputDir, writeAssembly = true) shouldNotBe null
+        }
+    }
+
     test("bit instruction is used for testing bits 6 and 7 of a byte") {
         val text = $$"""
 main {
@@ -959,7 +1011,7 @@ main {
        str foo = "foo"
        str bar = "bar"
        bool @shared flag = true
-       uword @shared foobar = if flag foo else bar
+       pointer @shared foobar = if flag foo else bar
     }
 }"""
         compileText(C64Target(), false, src, outputDir, writeAssembly = true) shouldNotBe null
@@ -1222,6 +1274,159 @@ main {
         compileResult!!.simulate()
     }
 
+    test("if_* branch with empty true body and non-empty else body compiles on classic 6502") {
+        val conditions = listOf(
+            "if_cs", "if_cc", "if_vs", "if_vc", "if_eq", "if_z",
+            "if_ne", "if_nz", "if_pl", "if_pos", "if_mi", "if_neg"
+        )
+        for (condition in conditions) {
+            val src = """
+                main {
+                    sub start() {
+                        ubyte @shared x
+                        $condition {
+                        } else {
+                            x = 1
+                        }
+                    }
+                }"""
+            for (target in listOf(C64Target(), Cx16Target())) {
+                for (optimize in listOf(false, true)) {
+                    withClue("$condition target=${target.name} optimize=$optimize") {
+                        compileText(target, optimize, src, outputDir, writeAssembly = true) shouldNotBe null
+                    }
+                }
+            }
+        }
+    }
+
+    test("amiga1200 compiles fixed 6502-specific crash cases") {
+        val conditionSrc = """
+            main { sub start() {
+                ubyte @shared x
+                if_cs { } else { x = 1 }
+                if_cc { } else { x = 2 }
+                if_vs { } else { x = 3 }
+                if_vc { } else { x = 4 }
+                if_eq { } else { x = 5 }
+                if_z  { } else { x = 6 }
+                if_ne { } else { x = 7 }
+                if_nz { } else { x = 8 }
+                if_pl { } else { x = 9 }
+                if_pos { } else { x = 10 }
+                if_mi { } else { x = 11 }
+                if_neg { } else { x = 12 }
+            }}"""
+        val repeatSrc = """
+            main { sub start() {
+                ubyte @shared x
+                repeat 0 { x++ }
+                repeat 1 { x++ }
+                repeat 256 { x++ }
+                repeat 257 { x++ }
+                repeat 65536 { x++ }
+                repeat 65537 { x++ }
+                repeat 70000 { x++ }
+            }}"""
+        val swapSrc = """
+            main {
+                struct Point { ubyte x  uword y }
+                Point @shared p
+                sub start() {
+                    ubyte @shared a, b
+                    uword @shared w1, w2
+                    ^^ubyte @shared bp
+                    ^^uword @shared wp
+                    a = 17
+                    b = 99
+                    bp = &b
+                    swap(a, bp^^)
+                    swap(bp^^, a)
+                    w1 = 1000
+                    w2 = 2000
+                    wp = &w2
+                    swap(w1, wp^^)
+                    swap(wp^^, w1)
+                    p.x = 5
+                    p.y = 3000
+                    swap(a, p.x)
+                    swap(p.x, a)
+                    swap(w1, p.y)
+                    swap(p.y, w1)
+                }
+            }"""
+        val pointerStructSrc = """
+            main {
+                struct Point { ubyte x  uword y }
+                sub start() {
+                    ^^Point @shared pts
+                    ubyte[16] @shared buf
+                    uword @shared v
+                    pts = &buf as ^^Point
+                    pts[0].x = 5
+                    pts[1].x = 6
+                    pts[1].y = 7
+                    v = pts[1].y
+                }
+            }"""
+        val multiplySrc = """
+            main { sub start() {
+                ubyte @shared x, y
+                uword @shared wx, wy
+                y = 5
+                wy = 1000
+                x = y * 0
+                x = y * 1
+                wx = wy * 0
+                wx = wy * 1
+            }}"""
+        val longReturnSrc = """
+            main {
+                long @shared gin_l = 300
+                ubyte @shared gin_b = 7
+                ubyte @shared side
+                long @shared out_l
+                ubyte @shared out_b
+                sub f() -> long, ubyte {
+                    side = 1
+                    return gin_l, gin_b
+                }
+                sub start() {
+                    out_l, out_b = f()
+                }
+            }"""
+        val eightReturnsSrc = """
+            main {
+                ubyte @shared side
+                sub f(ubyte k) -> long, long, long, long, long, long, long, ubyte {
+                    side = k
+                    return 0, 1, 2, 3, 4, 5, 6, 7
+                }
+                sub start() {
+                    long @shared l1, l2, l3, l4, l5, l6, l7
+                    ubyte @shared b
+                    l1, l2, l3, l4, l5, l6, l7, b = f(1)
+                }
+            }"""
+        val sources = listOf(
+            "if_* empty true branch" to conditionSrc,
+            "repeat bounds" to repeatSrc,
+            "mixed swap" to swapSrc,
+            "pointer to struct array" to pointerStructSrc,
+            "multiply by 0 or 1" to multiplySrc,
+            "long first return" to longReturnSrc,
+            "eight return values" to eightReturnsSrc,
+        )
+        for ([name, src] in sources) {
+            for (optimize in listOf(false, true)) {
+                withClue("$name optimize=$optimize") {
+                    compileText(Amiga1200Target(), optimize, src, outputDir,
+                        writeAssembly = true, assemble = false) shouldNotBe null
+                }
+            }
+        }
+    }
+
     test("pointer assignment to array element in 6502 backend") {
         val src = """
             %option no_sysinit
@@ -1308,6 +1513,59 @@ main {
             val bytes = result.compilationOptions.outputDir.resolve(result.compilerAst.name + ".bin").readBytes()
             bytes[2] shouldBe 0x4c.toByte()
             bytes[5] shouldBe 0x4c.toByte()
+        }
+    }
+
+    test("swap of array elements with non-array operands and non-simple indices compiles on classic 6502") {
+        val src = """
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            %option enable_floats
+            main {
+                struct Point { ubyte x  uword y }
+                Point @shared p
+                ubyte[8] @shared barr
+                uword[8] @shared warr
+                long[8] @shared larr
+                float[8] @shared farr
+                pointer[2] @shared ptrs
+                ubyte @shared b, i, j
+                uword @shared w
+                long @shared l
+                float @shared f
+                pointer @shared q
+                sub start() {
+                    i = 2
+                    j = 3
+                    swap(barr[0], b)
+                    swap(barr[i], b)
+                    swap(barr[i+1], barr[0])
+                    swap(barr[i+1], b)
+                    swap(warr[0], w)
+                    swap(warr[i], w)
+                    swap(warr[i+1], warr[0])
+                    swap(larr[0], l)
+                    swap(larr[i], l)
+                    swap(larr[i+1], larr[0])
+                    swap(farr[0], f)
+                    swap(farr[i], f)
+                    swap(farr[i+1], farr[0])
+                    swap(ptrs[0], q)
+                    swap(ptrs[0], ptrs[1])
+                    swap(p.x, b)
+                    swap(p.y, w)
+                }
+            }
+        """.trimIndent()
+
+        for (target in listOf(C64Target(), Cx16Target())) {
+            for (optimize in listOf(false, true)) {
+                withClue("target=$target optimize=$optimize") {
+                    compileText(target, optimize, src, outputDir,
+                        writeAssembly = true, assemble = false) shouldNotBe null
+                }
+            }
         }
     }
 })

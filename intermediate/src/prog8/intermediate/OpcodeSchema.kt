@@ -197,6 +197,7 @@ object OpcodeSchemas {
                 is MemoryReference.Direct -> MemoryKind.DIRECT
                 is MemoryReference.Indexed -> MemoryKind.INDEXED
                 is MemoryReference.Indirect -> MemoryKind.INDIRECT
+                is MemoryReference.IndirectIndexed -> MemoryKind.INDIRECT
             }
             require(kind == memorySchema.kind) { "${instruction.opcode}: needs ${memorySchema.kind} memory reference, got $kind" }
         }
@@ -358,7 +359,7 @@ object OpcodeSchemas {
         for (opcode in listOf(Opcode.LOADMZL, Opcode.LOADMSL, Opcode.LOADIZL, Opcode.LOADISL)) {
             val indirect = opcode in listOf(Opcode.LOADIZL, Opcode.LOADISL)
             val kind = if (indirect) MemoryKind.INDIRECT else MemoryKind.DIRECT
-            define(opcode, "B", memoryEffect = MemoryEffect.READ) { t ->
+            define(opcode, "B", memoryEffect = MemoryEffect.READ) {
                 listOf(
                     reg(fileOf(IRDataType.LONG), InstructionSlot.DEST, OperandRole.RESULT, OperandDirection.DEF, TypeRule.Fixed(IRDataType.LONG)),
                     mem(kind, MemoryEffect.READ)
@@ -411,6 +412,18 @@ object OpcodeSchemas {
             )
         }
         define(Opcode.STOREP_INC, "BWL", memoryEffect = MemoryEffect.READ_WRITE) {
+            listOf(
+                ireg(InstructionSlot.SRC_A, OperandRole.VALUE, OperandDirection.USE),
+                mem(MemoryKind.DIRECT, MemoryEffect.READ_WRITE)
+            )
+        }
+        define(Opcode.LOADP_DEC, "BWL", memoryEffect = MemoryEffect.READ_WRITE) {
+            listOf(
+                ireg(InstructionSlot.DEST, OperandRole.RESULT, OperandDirection.DEF),
+                mem(MemoryKind.DIRECT, MemoryEffect.READ_WRITE)
+            )
+        }
+        define(Opcode.STOREP_DEC, "BWL", memoryEffect = MemoryEffect.READ_WRITE) {
             listOf(
                 ireg(InstructionSlot.SRC_A, OperandRole.VALUE, OperandDirection.USE),
                 mem(MemoryKind.DIRECT, MemoryEffect.READ_WRITE)
@@ -761,7 +774,7 @@ object OpcodeSchemas {
             Triple(Opcode.BSIGB, "L", IRDataType.BYTE),
             Triple(Opcode.MIDB, "L", IRDataType.BYTE)
         )
-        for ((opcode, types, destType) in extractions) {
+        for ([opcode, types, destType] in extractions) {
             define(opcode, types) {
                 listOf(
                     ireg(InstructionSlot.DEST, OperandRole.RESULT, OperandDirection.DEF, TypeRule.Fixed(destType)),

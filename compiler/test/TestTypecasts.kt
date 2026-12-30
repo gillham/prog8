@@ -15,6 +15,7 @@ import prog8.ast.statements.IfElse
 import prog8.code.core.BaseDataType
 import prog8.code.core.DataType
 import prog8.code.core.Position
+import prog8.code.target.Amiga500Target
 import prog8.code.target.C64Target
 import prog8.code.target.VMTarget
 import prog8tests.helpers.ErrorReporterForTests
@@ -38,7 +39,7 @@ class TestTypecasts: FunSpec({
         val result = compileText(C64Target(), false, text, outputDir, writeAssembly = false, errors = errors)
         result shouldBe null
         errors.errors.size shouldBe 1
-        errors.errors[0] shouldContain "type mismatch, was: float expected one of: [UWORD, WORD, LONG, QUAD, UQUAD]"
+        errors.errors[0] shouldContain "type mismatch, was: float expected one of: [POINTER, UWORD, WORD, LONG, QUAD, UQUAD]"
     }
 
     test("not casting bool operands to logical operators") {
@@ -759,7 +760,7 @@ main {
         errors.errors[3] shouldContain (":9:28: value type uword doesn't match target")
     }
 
-    test("return 0 for str converted to uword") {
+    test("str return to uword is only implicit on 16-bit-pointer targets") {
         val src = """
 main {
     sub start() {
@@ -774,7 +775,10 @@ main {
         return 42
     }
 }"""
-        compileText(VMTarget(), true, src, outputDir, writeAssembly = true) shouldNotBe null
+        val errors = ErrorReporterForTests()
+        compileText(VMTarget(), true, src, outputDir, writeAssembly = true, errors = errors) shouldBe null
+        errors.errors.size shouldBe 1
+        errors.errors[0] shouldContain "use an explicit typecast"
         compileText(C64Target(), true, src, outputDir, writeAssembly = true) shouldNotBe null
     }
 
@@ -1062,6 +1066,75 @@ main {
 }"""
         compileText(C64Target(), false, src, outputDir, writeAssembly = true) shouldNotBe null
         compileText(VMTarget(), false, src, outputDir, writeAssembly = true) shouldNotBe null
+    }
+
+    test("numeric literal cast to typed pointer doesn't crash the compiler") {
+        val text = $$"""
+            %zeropage basicsafe
+            main {
+                const uword ADDR = $a000
+
+                sub addr() -> pointer {
+                    return $a000 as pointer
+                }
+
+                sub foo() -> ^^ubyte {
+                    return $a000 as ^^ubyte
+                }
+
+                sub start() {
+                    ^^ubyte p = $a000 as ^^ubyte
+                    p = ADDR as ^^ubyte
+                    @(p) = 42
+                    uword w = ADDR
+                    ^^uword qw = w as ^^uword
+                    ^^ubyte q = addr() as ^^ubyte
+                    p = foo()
+                }
+            }"""
+        compileText(C64Target(), false, text, outputDir, writeAssembly = true) shouldNotBe null
+        compileText(C64Target(), true, text, outputDir, writeAssembly = true) shouldNotBe null
+        compileText(VMTarget(), false, text, outputDir, writeAssembly = true) shouldNotBe null
+        compileText(VMTarget(), true, text, outputDir, writeAssembly = true) shouldNotBe null
+    }
+
+    test("numeric literal typed pointer init on 32-bit pointer target doesn't loop constantfold") {
+        val text = $$"""
+            main {
+                sub start() {
+                    ^^ubyte p = 0
+                    @(p) = 1
+                    if p != 0 { }
+                    bool b = p == 0
+                }
+
+                sub get() -> ^^ubyte {
+                    return 0
+                }
+
+                sub start2() {
+                    ^^ubyte p
+                    p = 0
+                    ^^ubyte q = get()
+                    if q != 0 { }
+                }
+            }"""
+        compileText(VMTarget(), false, text, outputDir, writeAssembly = true) shouldNotBe null
+        compileText(VMTarget(), true, text, outputDir, writeAssembly = true) shouldNotBe null
+        compileText(Amiga500Target(), false, text, outputDir, writeAssembly = true, assemble = false) shouldNotBe null
+        compileText(Amiga500Target(), true, text, outputDir, writeAssembly = true, assemble = false) shouldNotBe null
+    }
+
+    test("unrepresentable numeric literal cast to typed pointer is a proper error") {
+        val text = $$"""
+            main {
+                sub start() {
+                    ^^ubyte p = 70000.0 as ^^ubyte
+                }
+            }"""
+        val errors = ErrorReporterForTests()
+        compileText(C64Target(), false, text, outputDir, writeAssembly = false, errors = errors) shouldBe null
+        errors.errors.single() shouldContain "can only cast uword or long to pointer"
     }
 
     test("typecast of array element as left operand of shift into long target doesn't crash codegen") {

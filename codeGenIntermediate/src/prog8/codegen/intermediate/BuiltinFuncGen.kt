@@ -706,16 +706,9 @@ internal class BuiltinFuncGen(private val codeGen: IRCodeGen, private val exprGe
                     it += IRInstructions.storeZero(Opcode.STOREZM, dt, IRMemory.direct(address.toAddress()))
                 }
             } else {
-                val (address, offset) = exprGen.getAddressAndOffset(call.args[0])
-                if(address!=null) {
-                    val tr = exprGen.translateExpression(address)
-                    addToResult(result, tr, tr.resultReg, -1)
-                    addInstr(result, IRInstructions.storeZero(Opcode.STOREZI, dt, IRMemory.indirect(tr.resultReg, offset!!)), null)
-                } else {
-                    val tr = exprGen.translateExpression(call.args[0])
-                    addToResult(result, tr, tr.resultReg, -1)
-                    addInstr(result, IRInstructions.storeZero(Opcode.STOREZI, dt, IRMemory.indirect(tr.resultReg)), null)
-                }
+                val [addressChunks, memory] = exprGen.translateAddressMemory(call.args[0], splitConstantOffset = true)
+                result += addressChunks
+                addInstr(result, IRInstructions.storeZero(Opcode.STOREZI, dt, memory), null)
             }
         } else {
             val valueTr = exprGen.translateExpression(call.args[1])
@@ -728,26 +721,11 @@ internal class BuiltinFuncGen(private val codeGen: IRCodeGen, private val exprGe
                     addInstr(result, IRInstructions.storeMemory(Opcode.STOREM, dt, valueTr.resultReg, IRMemory.direct(address.toAddress())), null)
                 }
             } else {
-                val (address, offset) = exprGen.getAddressAndOffset(call.args[0])
-                if(address!=null) {
-                    val addressTr = exprGen.translateExpression(address)
-                    addToResult(result, valueTr, valueTr.resultReg, valueTr.resultFpReg)
-                    addToResult(result, addressTr, addressTr.resultReg, -1)
-                    if(dt==IRDataType.FLOAT) {
-                        addInstr(result, IRInstructions.storeMemory(Opcode.STOREI, IRDataType.FLOAT, valueTr.resultFpReg, IRMemory.indirect(addressTr.resultReg, offset!!)), null)
-                    } else {
-                        addInstr(result, IRInstructions.storeMemory(Opcode.STOREI, dt, valueTr.resultReg, IRMemory.indirect(addressTr.resultReg, offset!!)), null)
-                    }
-                } else {
-                    val addressTr = exprGen.translateExpression(call.args[0])
-                    addToResult(result, valueTr, valueTr.resultReg, valueTr.resultFpReg)
-                    addToResult(result, addressTr, addressTr.resultReg, -1)
-                    if(dt==IRDataType.FLOAT) {
-                        addInstr(result, IRInstructions.storeMemory(Opcode.STOREI, IRDataType.FLOAT, valueTr.resultFpReg, IRMemory.indirect(addressTr.resultReg)), null)
-                    } else {
-                        addInstr(result, IRInstructions.storeMemory(Opcode.STOREI, dt, valueTr.resultReg, IRMemory.indirect(addressTr.resultReg)), null)
-                    }
-                }
+                val [addressChunks, memory] = exprGen.translateAddressMemory(call.args[0], splitConstantOffset = true)
+                addToResult(result, valueTr, valueTr.resultReg, valueTr.resultFpReg)
+                result += addressChunks
+                val valueReg = if(dt==IRDataType.FLOAT) valueTr.resultFpReg else valueTr.resultReg
+                addInstr(result, IRInstructions.storeMemory(Opcode.STOREI, dt, valueReg, memory), null)
             }
         }
         return ExpressionCodeResult(result, IRDataType.BYTE, -1, -1)
@@ -762,10 +740,10 @@ internal class BuiltinFuncGen(private val codeGen: IRCodeGen, private val exprGe
                 addInstr(result, IRInstructions.loadMemory(Opcode.LOADM, IRDataType.FLOAT, resultFpRegister, IRMemory.direct(address.toAddress())), null)
                 ExpressionCodeResult(result, IRDataType.FLOAT, -1, resultFpRegister)
             } else {
-                val tr = exprGen.translateExpression(call.args.single())
-                addToResult(result, tr, tr.resultReg, -1)
+                val [addressChunks, memory] = exprGen.translateAddressMemory(call.args.single(), splitConstantOffset = false)
+                result += addressChunks
                 val resultFpReg = codeGen.registers.next(IRDataType.FLOAT)
-                addInstr(result, IRInstructions.loadMemory(Opcode.LOADI, IRDataType.FLOAT, resultFpReg, IRMemory.indirect(tr.resultReg)), null)
+                addInstr(result, IRInstructions.loadMemory(Opcode.LOADI, IRDataType.FLOAT, resultFpReg, memory), null)
                 ExpressionCodeResult(result, IRDataType.FLOAT, -1, resultFpReg)
             }
         } else {
@@ -775,10 +753,10 @@ internal class BuiltinFuncGen(private val codeGen: IRCodeGen, private val exprGe
                 addInstr(result, IRInstructions.loadMemory(Opcode.LOADM, dt, resultRegister, IRMemory.direct(address.toAddress())), null)
                 ExpressionCodeResult(result, dt, resultRegister, -1)
             } else {
-                val tr = exprGen.translateExpression(call.args.single())
-                addToResult(result, tr, tr.resultReg, -1)
+                val [addressChunks, memory] = exprGen.translateAddressMemory(call.args.single(), splitConstantOffset = false)
+                result += addressChunks
                 val resultReg = codeGen.registers.next(dt)
-                addInstr(result, IRInstructions.loadMemory(Opcode.LOADI, dt, resultReg, IRMemory.indirect(tr.resultReg)), null)
+                addInstr(result, IRInstructions.loadMemory(Opcode.LOADI, dt, resultReg, memory), null)
                 ExpressionCodeResult(result, dt, resultReg, -1)
             }
         }
@@ -804,19 +782,15 @@ internal class BuiltinFuncGen(private val codeGen: IRCodeGen, private val exprGe
             ExpressionCodeResult(result, IRDataType.BYTE, resultRegister, -1)
         } else {
             val resultReg = codeGen.registers.next(IRDataType.BYTE)
-            val (baseaddress, offset) = exprGen.getAddressAndOffset(address)
-            val addrExpr = baseaddress ?: address
-            val finalOffset = if (baseaddress != null) offset!! else 0
-
-            val addressTr = exprGen.translateExpression(addrExpr)
+            val [addressChunks, memory] = exprGen.translateAddressMemory(address, splitConstantOffset = true)
             if (newValueTr != null) addToResult(result, newValueTr, newValueTr.resultReg, -1)
-            addToResult(result, addressTr, addressTr.resultReg, -1)
+            result += addressChunks
 
-            addInstr(result, IRInstructions.loadMemory(Opcode.LOADI, IRDataType.BYTE, resultReg, IRMemory.indirect(addressTr.resultReg, finalOffset)), null)
+            addInstr(result, IRInstructions.loadMemory(Opcode.LOADI, IRDataType.BYTE, resultReg, memory), null)
             if (newValueTr == null) {
-                addInstr(result, IRInstructions.storeZero(Opcode.STOREZI, IRDataType.BYTE, IRMemory.indirect(addressTr.resultReg, finalOffset)), null)
+                addInstr(result, IRInstructions.storeZero(Opcode.STOREZI, IRDataType.BYTE, memory), null)
             } else {
-                addInstr(result, IRInstructions.storeMemory(Opcode.STOREI, IRDataType.BYTE, newValueTr.resultReg, IRMemory.indirect(addressTr.resultReg, finalOffset)), null)
+                addInstr(result, IRInstructions.storeMemory(Opcode.STOREI, IRDataType.BYTE, newValueTr.resultReg, memory), null)
             }
             ExpressionCodeResult(result, IRDataType.BYTE, resultReg, -1)
         }
@@ -849,7 +823,7 @@ internal class BuiltinFuncGen(private val codeGen: IRCodeGen, private val exprGe
 
     /** The register with the quad argument of lsb, lsw, msb or msw, or null for another type; an untyped 8-byte address arrives in a pointer register. */
     private fun quadArgument(arg: PtExpression, tr: ExpressionCodeResult, result: MutableList<IRCodeChunkBase>): Int? {
-        if(!arg.type.isQuad)
+        if(!arg.type.isQuad && !(arg.type.isPointer && codeGen.options.compTarget.POINTER_MEM_SIZE == 8u))
             return null
         if(tr.dt==IRDataType.QUAD)
             return tr.resultReg
@@ -1039,7 +1013,7 @@ internal class BuiltinFuncGen(private val codeGen: IRCodeGen, private val exprGe
                         if(offset > 0)
                             addInstr(result, IRInstructions.binaryImmediate(Opcode.ADD, IRDataType.POINTER, pointerTr.resultReg, offset), null)
                     } else {
-                        val (code, indexWordReg) = codeGen.loadIndexReg(target.index, true)
+                        val [code, indexWordReg] = codeGen.loadIndexReg(target.index, true)
                         result += code
                         val (offsetCode, offsetReg) = codeGen.elementOffset(indexWordReg, eltSize)
                         result += offsetCode
@@ -1109,7 +1083,7 @@ internal class BuiltinFuncGen(private val codeGen: IRCodeGen, private val exprGe
                                 it += IRInstructions.storeZero(Opcode.STOREZX, IRDataType.BYTE, IRMemory.indexed(targetVariable.name, offsetReg, codeGen.options.compTarget.indexRegType))
                             }
                         } else {
-                            val (code, indexReg) = codeGen.loadIndexReg(target.index, codeGen.wordArrayIndex)
+                            val [code, indexReg] = codeGen.loadIndexReg(target.index, codeGen.wordArrayIndex)
                             result += code
                             result += IRCodeChunk(null, null).also {
                                 val offset = byteOffset(eltSize)
@@ -1127,7 +1101,7 @@ internal class BuiltinFuncGen(private val codeGen: IRCodeGen, private val exprGe
                                 it += IRInstructions.storeMemory(Opcode.STOREX, IRDataType.BYTE, valueTr.resultReg, IRMemory.indexed(targetVariable.name, offsetReg, codeGen.options.compTarget.indexRegType))
                             }
                         } else {
-                            val (code, indexReg) = codeGen.loadIndexReg(target.index, codeGen.wordArrayIndex)
+                            val [code, indexReg] = codeGen.loadIndexReg(target.index, codeGen.wordArrayIndex)
                             result += code
                             result += IRCodeChunk(null, null).also {
                                 val offset = byteOffset(eltSize)
@@ -1148,7 +1122,7 @@ internal class BuiltinFuncGen(private val codeGen: IRCodeGen, private val exprGe
         val info = extractStructArrayIndexInfo(call.args[0], codeGen) ?: return null
         val isZero = codeGen.isZero(call.args[1])
         val result = mutableListOf<IRCodeChunkBase>()
-        val (idxCode, indexReg) = codeGen.loadIndexReg(info.idxExpr, codeGen.wordArrayIndex)
+        val [idxCode, indexReg] = codeGen.loadIndexReg(info.idxExpr, codeGen.wordArrayIndex)
         result += idxCode
         return if(isZero) {
             result += IRCodeChunk(null, null).also {

@@ -689,7 +689,8 @@ internal class PrimitiveAssignmentsGen(
                 storeRegisterAInMemoryAddress(target.memory!!)
             }
             TargetStorageKind.ARRAY -> {
-                if(target.array!!.pointerderef!=null) {
+                val deref = target.array!!.pointerderef
+                if(deref!=null) {
                     pointergen.assignByteVar(IndexedPtrTarget(target), varName, false, false)
                     return
                 }

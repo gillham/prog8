@@ -1,6 +1,6 @@
 
 Prog8 compiler v14.1-SNAPSHOT-llvm.1 by Irmen de Jong (irmen@razorvine.net)
-Prerelease version from git commit d8bd8fc6 in branch llvm
+Prerelease version from git commit 14c68309 in branch llvm
 This software is licensed under the GNU GPL 3.0, see https://www.gnu.org/licenses/gpl.html
 LLVM version by Claude Code and Andrew Gillham (gillham@roadsign.com)
 Report issues with this version at https://github.com/gillham/prog8/issues
@@ -20,33 +20,33 @@ cmp  (ubyte|byte|uword|word|long value1, ubyte|byte|uword|word|long|float value2
 divmod  (ubyte|uword dividend, ubyte|uword divisor) -> undefined, undefined
 len  (str|array|array_splitw values) -> uword
 lmh  (long value) -> ubyte, ubyte, ubyte
-lsb  (uword|word|long|quad|uquad value) -> ubyte
-lsw  (uword|word|long|quad|uquad value) -> uword
+lsb  (pointer|uword|word|long|quad|uquad value) -> ubyte
+lsw  (pointer|uword|word|long|quad|uquad value) -> uword
 max  (byte val1, byte val2) -> undefined
 memory  (str name, uword size, uword alignment) -> pointer
 min  (byte val1, byte val2) -> undefined
 mklong  (ubyte msb, ubyte b2, ubyte b1, ubyte lsb) -> long
 mklong2  (uword msw, uword lsw) -> long
 mkword  (ubyte msb, ubyte lsb) -> uword
-msb  (uword|word|long|quad|uquad value) -> ubyte
-msw  (uword|word|long|quad|uquad value) -> uword
+msb  (pointer|uword|word|long|quad|uquad value) -> ubyte
+msw  (pointer|uword|word|long|quad|uquad value) -> uword
 offsetof  (ubyte field) -> ubyte
-peek  (uword|long|uquad|pointer address) -> ubyte
-peekbool  (uword|long|uquad|pointer address) -> bool
-peekf  (uword|long|uquad|pointer address) -> float
-peekl  (uword|long|uquad|pointer address) -> long
+peek  (pointer|uword|long|uquad address) -> ubyte
+peekbool  (pointer|uword|long|uquad address) -> bool
+peekf  (pointer|uword|long|uquad address) -> float
+peekl  (pointer|uword|long|uquad address) -> long
 peekp  (pointer|uword|long|uquad address) -> pointer
-peekq  (uword|long|uquad|pointer address) -> quad
-peekw  (uword|long|uquad|pointer address) -> uword
-poke  (uword|long|uquad|pointer address, ubyte|byte value)
-pokebool  (uword|long|uquad|pointer address, bool value)
-pokebowl  (uword|long|uquad|pointer address, bool value)
-pokef  (uword|long|uquad|pointer address, float value)
-pokel  (uword|long|uquad|pointer address, long value)
-pokemon  (uword|long|uquad|pointer address, ubyte value) -> ubyte
+peekq  (pointer|uword|long|uquad address) -> quad
+peekw  (pointer|uword|long|uquad address) -> uword
+poke  (pointer|uword|long|uquad address, ubyte|byte value)
+pokebool  (pointer|uword|long|uquad address, bool value)
+pokebowl  (pointer|uword|long|uquad address, bool value)
+pokef  (pointer|uword|long|uquad address, float value)
+pokel  (pointer|uword|long|uquad address, long value)
+pokemon  (pointer|uword|long|uquad address, ubyte value) -> ubyte
 pokep  (pointer|uword|long|uquad address, pointer value)
-pokeq  (uword|long|uquad|pointer address, quad|uquad value)
-pokew  (uword|long|uquad|pointer address, uword|word value)
+pokeq  (pointer|uword|long|uquad address, quad|uquad value)
+pokew  (pointer|uword|long|uquad address, uword|word value)
 pop  () -> ubyte
 popf  () -> float
 popl  () -> long
@@ -58,7 +58,7 @@ pushf  (float value)
 pushl  (long value)
 pushp  (pointer value)
 pushq  (quad|uquad value)
-pushw  (uword|word|pointer value)
+pushw  (uword|word value)
 rol  (ubyte|uword|long item)
 rol2  (ubyte|uword|long item)
 ror  (ubyte|uword|long item)
@@ -6048,6 +6048,7 @@ sound  {
     const uword  PERIOD_MIN
     const ubyte  VOL_MAX
     const ubyte  VOL_MUTE
+    clear_audio_flags  ()
     closedown  ()
     init  ()
     is_playing  (ubyte channel) -> bool
@@ -6199,6 +6200,10 @@ sys  {
     long @shared  UtilityBase
     ^^ubyte @shared  arguments
     const ubyte  target
+    bswap16  (uword value @D0) -> uword @D0
+    bswap16_array  (long addr @A0, uword count @D1)
+    bswap32  (long value @D0) -> long @D0
+    bswap32_array  (long addr @A0, uword count @D1)
     clear_carry  ()
     cpuAtLeast68020  () -> bool @Pz
     die  (uword code, str message)
@@ -6211,6 +6216,10 @@ sys  {
     memsetw  (long mem @D0, uword numwords @D1, uword value @D2)
     progend  () -> long @A0
     progstart  () -> long @A0
+    read_be_long  (long addr @A0) -> long @D0
+    read_be_uword  (long addr @A0) -> uword @D0
+    read_le_long  (long addr @A0) -> long @D0
+    read_le_uword  (long addr @A0) -> uword @D0
     reset_system  ()
     set_carry  ()
     stack_size  () -> long @D0
@@ -6513,7 +6522,6 @@ wavfile  {
     convert_8bit_stereo  (long src @A0, long dst_left @A1, long dst_right @A2, long nframes @D0)
     deinterleave_16bit_stereo_be  (long src @A0, long dst_left @A1, long dst_right @A2, long nframes @D0)
     parse_header  (^^ubyte wav_data) -> bool
-    read_le_word  (long addr) -> uword
 }
 
 

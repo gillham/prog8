@@ -227,7 +227,7 @@ returnr.w r9.w
         errors.errors shouldBe emptyList()
         val ir = second.resolve("plain.p8ir").readText()
         ir shouldContain "<SUB NAME=\"main.start\" RETURNS=\"\" POS=\"[plain.p8: line 3 col 5-6]\" FRAMESIZE=\"4\">"
-        ir shouldContain "call main.add(frame:10=r2.w,frame:8=r3.b):r4.w"
+        ir shouldContain "call main.add(r2.w@s10,r3.b@s11):r4.w"
         val asm = second.resolve("plain.asm").readLines().map { it.substringBefore(';').trim() }
         asm.count { it.startsWith("link  a5,") } shouldBe 2
         asm.any { it == "main.start.total:" || it == "main.add.a:" } shouldBe false

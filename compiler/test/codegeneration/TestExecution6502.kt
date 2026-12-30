@@ -18,6 +18,7 @@ import prog8tests.helpers.compileText
 import prog8tests.helpers.simulate
 import razorvine.ksim65.Disassembler
 import java.nio.file.Files
+import kotlin.io.path.readText
 
 
 /**
@@ -648,7 +649,7 @@ class TestExecution6502 : FunSpec({
         val machine = compileResult!!.simulate(execute = false)
 
         val disassembler = Disassembler(machine.cpu)
-        val (lines, _) = disassembler.disassemble(machine.ram.data, 0x1000..0x1040, 0x0000)
+        val [lines, _] = disassembler.disassemble(machine.ram.data, 0x1000..0x1040, 0x0000)
 
         lines.shouldNotBeEmpty()
         // we check if some expected instructions are there
@@ -1243,6 +1244,483 @@ class TestExecution6502 : FunSpec({
             val machine = compileResult.simulate()
             machine.assertMemory(0x0407, 0x20)
             machine.assertMemory(0x0507, 0x20)
+        }
+    }
+
+    test("memory region supports 16-bit indexing while byte indexing stays absolute indexed") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &ubyte[1000] buf = $0400
+                &ubyte poweroff = $f203
+                &ubyte result1 = $02
+                &ubyte result2 = $03
+                &ubyte result3 = $04
+
+                sub start() {
+                    ubyte @shared idx8 = 7
+                    uword @shared idx16 = 300
+                    buf[idx8] = $11
+                    buf[idx16] = $22
+                    buf[999] = $33
+                    result1 = buf[idx8]
+                    result2 = buf[idx16]
+                    result3 = buf[999]
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (optimize in listOf(false, true)) {
+            val compileResult = compileText(C64Target(), optimize, src, outputDir, writeAssembly=true)!!
+            val asmFile = compileResult.compilationOptions.outputDir.resolve(compileResult.compilerAst.name + ".asm")
+            val lines = Files.readAllLines(asmFile).map { it.trim() }
+            val start = lines.indexOfFirst { it.startsWith("p8s_start") && it.endsWith(".proc") }
+            start shouldNotBe -1
+            val end = lines.drop(start + 1).indexOf(".pend")
+            end shouldNotBe -1
+            val subroutine = lines.subList(start + 1, start + 1 + end)
+
+            // the byte-index path must remain the direct absolute indexed access
+            subroutine.count { it.startsWith("sta") && it.contains("p8v_buf,y") } shouldBe 1
+            subroutine.count { it.startsWith("lda") && it.contains("p8v_buf,y") } shouldBe 1
+            // the word-index paths build the full address
+            subroutine.count { it == "sta  (P8ZP_SCRATCH_W2),y" } shouldBe 1
+            subroutine.count { it == "lda  (P8ZP_SCRATCH_W2),y" } shouldBe 1
+            subroutine.any { it == "sta  $07e7" } shouldBe true
+            subroutine.any { it == "lda  $07e7" } shouldBe true
+
+            val machine = compileResult.simulate()
+            machine.assertMemory(0x0407, 0x11)
+            machine.assertMemory(0x052c, 0x22)
+            machine.assertMemory(0x07e7, 0x33)
+            machine.assertMemory(0x02, 0x11)
+            machine.assertMemory(0x03, 0x22)
+            machine.assertMemory(0x04, 0x33)
+        }
+    }
+
+    test("memory region supports 16-bit indexing for word elements") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &uword[1000] @nosplit words = $0400
+                &uword result = $02
+                &ubyte poweroff = $f203
+
+                sub start() {
+                    uword @shared idx = 300
+                    words[idx] = $1234
+                    result = words[idx]
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (optimize in listOf(false, true)) {
+            val compileResult = compileText(C64Target(), optimize, src, outputDir)!!
+            val machine = compileResult.simulate()
+            machine.assertMemory(0x0658, 0x34)
+            machine.assertMemory(0x0659, 0x12)
+            machine.assertMemory(0x02, 0x34)
+            machine.assertMemory(0x03, 0x12)
+        }
+    }
+
+    test("memory region 16-bit index supports augmented assignments and loops") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &ubyte[1000] buf = $0400
+                &ubyte result1 = $02
+                &ubyte result2 = $03
+                &ubyte result3 = $04
+                &ubyte poweroff = $f203
+
+                sub start() {
+                    uword @shared idx = 300
+                    buf[idx] = 10
+                    buf[idx] += 5
+                    buf[idx]++
+                    buf[idx] = buf[idx] + 2
+                    buf[idx] -= 1
+                    buf[idx]--
+                    result1 = buf[idx]
+                    for i in 0 to 999 {
+                        buf[i] = 1
+                    }
+                    result2 = buf[idx]
+                    result3 = buf[999]
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (target in listOf(C64Target(), Cx16Target())) {
+            val compileResult = compileText(target, true, src, outputDir)!!
+            val machine = compileResult.simulate(maxCycles = 2_000_000)
+            machine.assertMemory(0x02, 16)
+            machine.assertMemory(0x03, 1)
+            machine.assertMemory(0x04, 1)
+            machine.assertMemory(0x0400, 1)
+            machine.assertMemory(0x07e7, 1)
+        }
+    }
+
+    test("memory region 16-bit index handles base low-byte carry") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &ubyte[1000] buf = $0401
+                &ubyte result = $02
+                &ubyte poweroff = $f203
+
+                sub start() {
+                    uword @shared idx = 255
+                    buf[idx] = 10
+                    buf[idx]++
+                    result = buf[idx]
+                    buf[300] = 22
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (target in listOf(C64Target(), Cx16Target())) {
+            for (optimize in listOf(false, true)) {
+                val compileResult = compileText(target, optimize, src, outputDir)!!
+                val machine = compileResult.simulate()
+                machine.assertMemory(0x0500, 11)   // $0401 + 255, with carry into the high byte
+                machine.assertMemory(0x052d, 22)   // $0401 + 300
+                machine.assertMemory(0x02, 11)
+            }
+        }
+    }
+
+    test("memory region word index within 256 bytes uses absolute indexed access") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &ubyte[256] buf = $0400
+                &ubyte result1 = $0300
+                &ubyte result2 = $0301
+                &ubyte result3 = $0302
+                &ubyte result4 = $0303
+                &ubyte poweroff = $f203
+
+                sub start() {
+                    uword @shared idx = $0205
+                    uword @shared idx2 = $0107
+                    ubyte @shared small = 9
+                    buf[idx] = $11
+                    buf[idx]++
+                    buf[idx2 % 256] = $22
+                    buf[idx >> 8] = $33
+                    buf[small as uword] = $44
+                    result1 = buf[idx]
+                    result2 = buf[idx2 % 256]
+                    result3 = buf[idx >> 8]
+                    result4 = buf[small as uword]
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (target in listOf(C64Target(), Cx16Target())) {
+            for (optimize in listOf(false, true)) {
+                val compileResult = compileText(target, optimize, src, outputDir, writeAssembly=true)!!
+                val asmFile = compileResult.compilationOptions.outputDir.resolve(compileResult.compilerAst.name + ".asm")
+                val lines = Files.readAllLines(asmFile).map { it.trim() }
+                val start = lines.indexOfFirst { it.startsWith("p8s_start") && it.endsWith(".proc") }
+                start shouldNotBe -1
+                val end = lines.drop(start + 1).indexOf(".pend")
+                end shouldNotBe -1
+                val subroutine = lines.subList(start + 1, start + 1 + end)
+
+                subroutine.count { it.startsWith("sta") && it.contains("p8v_buf,y") } shouldBe 4
+                subroutine.count { it.startsWith("lda") && it.contains("p8v_buf,y") } shouldBe 4
+                subroutine.count { it.startsWith("inc") && it.contains("p8v_buf,x") } shouldBe 1
+                subroutine.count { it == "sta  (P8ZP_SCRATCH_W2),y" } shouldBe 0
+                subroutine.count { it == "lda  (P8ZP_SCRATCH_W2),y" } shouldBe 0
+
+                val machine = compileResult.simulate(maxCycles = 2_000_000)
+                machine.assertMemory(0x0405, 0x12)
+                machine.assertMemory(0x0407, 0x22)
+                machine.assertMemory(0x0402, 0x33)
+                machine.assertMemory(0x0409, 0x44)
+                machine.assertMemory(0x0300, 0x12)
+                machine.assertMemory(0x0301, 0x22)
+                machine.assertMemory(0x0302, 0x33)
+                machine.assertMemory(0x0303, 0x44)
+            }
+        }
+    }
+
+    test("memory region word index within 256 bytes supports word elements") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &uword[128] @nosplit words = $0400
+                &uword result = $02
+                &ubyte poweroff = $f203
+
+                sub start() {
+                    uword @shared idx = 5
+                    words[idx] = $1234
+                    result = words[idx]
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (optimize in listOf(false, true)) {
+            val compileResult = compileText(C64Target(), optimize, src, outputDir, writeAssembly=true)!!
+            val asmFile = compileResult.compilationOptions.outputDir.resolve(compileResult.compilerAst.name + ".asm")
+            val lines = Files.readAllLines(asmFile).map { it.trim() }
+            val start = lines.indexOfFirst { it.startsWith("p8s_start") && it.endsWith(".proc") }
+            start shouldNotBe -1
+            val end = lines.drop(start + 1).indexOf(".pend")
+            end shouldNotBe -1
+            val subroutine = lines.subList(start + 1, start + 1 + end)
+
+            subroutine.count { it.startsWith("sta") && it.contains("p8v_words,y") } shouldBe 1
+            subroutine.count { it.startsWith("sta") && it.contains("p8v_words+1,y") } shouldBe 1
+            subroutine.count { it.startsWith("lda") && it.contains("p8v_words,y") } shouldBe 1
+            subroutine.count { it.startsWith("ldx") && it.contains("p8v_words+1,y") } shouldBe 1
+            subroutine.count { it == "sta  (P8ZP_SCRATCH_W2),y" } shouldBe 0
+            subroutine.count { it == "lda  (P8ZP_SCRATCH_W2),y" } shouldBe 0
+
+            val machine = compileResult.simulate()
+            machine.assertMemory(0x040a, 0x34)
+            machine.assertMemory(0x040b, 0x12)
+            machine.assertMemory(0x02, 0x34)
+            machine.assertMemory(0x03, 0x12)
+        }
+    }
+
+    test("memory region word index on a larger region keeps the general path unless provable") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &ubyte[1000] buf = $0400
+                &ubyte[1000] buf2 = $0800
+                &ubyte result = $0300
+                &ubyte result2 = $0301
+                &ubyte poweroff = $f203
+
+                sub start() {
+                    uword @shared idx = 300
+                    buf[idx] = $42
+                    buf2[idx & $ff] = $43
+                    result = buf[idx]
+                    result2 = buf2[idx & $ff]
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (optimize in listOf(false, true)) {
+            val compileResult = compileText(C64Target(), optimize, src, outputDir, writeAssembly=true)!!
+            val asmFile = compileResult.compilationOptions.outputDir.resolve(compileResult.compilerAst.name + ".asm")
+            val lines = Files.readAllLines(asmFile).map { it.trim() }
+            val start = lines.indexOfFirst { it.startsWith("p8s_start") && it.endsWith(".proc") }
+            start shouldNotBe -1
+            val end = lines.drop(start + 1).indexOf(".pend")
+            end shouldNotBe -1
+            val subroutine = lines.subList(start + 1, start + 1 + end)
+
+            subroutine.any { it == "sta  (P8ZP_SCRATCH_W2),y" } shouldBe true
+            subroutine.any { it == "lda  (P8ZP_SCRATCH_W2),y" } shouldBe true
+            subroutine.none { it.startsWith("sta") && it.contains("p8v_buf,y") } shouldBe true
+            subroutine.any { it.startsWith("sta") && it.contains("p8v_buf2,y") } shouldBe true
+            subroutine.any { it.startsWith("lda") && it.contains("p8v_buf2,y") } shouldBe true
+
+            val machine = compileResult.simulate()
+            machine.assertMemory(0x052c, 0x42)
+            machine.assertMemory(0x082c, 0x43)
+            machine.assertMemory(0x0300, 0x42)
+            machine.assertMemory(0x0301, 0x43)
+        }
+    }
+
+    test("memory region large word index augmented assignments use scratch ZP pointer") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &ubyte[1000] buf = $0400
+                &ubyte result1 = $0300
+                &ubyte result2 = $0301
+                &ubyte result3 = $0302
+                &ubyte poweroff = $f203
+
+                sub start() {
+                    uword @shared idx = 300
+                    ubyte @shared delta = 3
+                    buf[idx] = 10
+                    buf[idx] += 5
+                    buf[idx]++
+                    buf[idx] -= 2
+                    buf[idx]--
+                    result1 = buf[idx]
+                    buf[idx] += delta
+                    result2 = buf[idx]
+                    buf[idx] |= $0f
+                    buf[idx] &= $1f
+                    buf[idx] ^= $01
+                    result3 = buf[idx]
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (target in listOf(C64Target(), Cx16Target())) {
+            for (optimize in listOf(false, true)) {
+                val compileResult = compileText(target, optimize, src, outputDir, writeAssembly=true)!!
+                val asmFile = compileResult.compilationOptions.outputDir.resolve(compileResult.compilerAst.name + ".asm")
+                val lines = Files.readAllLines(asmFile).map { it.trim() }
+                val start = lines.indexOfFirst { it.startsWith("p8s_start") && it.endsWith(".proc") }
+                start shouldNotBe -1
+                val end = lines.drop(start + 1).indexOf(".pend")
+                end shouldNotBe -1
+                val subroutine = lines.subList(start + 1, start + 1 + end)
+
+                subroutine.any { it == "sta  (P8ZP_SCRATCH_W2),y" } shouldBe true
+                subroutine.any { it == "lda  (P8ZP_SCRATCH_W2),y" } shouldBe true
+                subroutine.none { it.contains("read_byte_from_address_in_AY") } shouldBe true
+                subroutine.none { it.contains("write_byte_X_to_address_in_AY") } shouldBe true
+
+                val machine = compileResult.simulate()
+                machine.assertMemory(0x052c, 30)
+                machine.assertMemory(0x0300, 13)
+                machine.assertMemory(0x0301, 16)
+                machine.assertMemory(0x0302, 30)
+            }
+        }
+    }
+
+    test("memory region 2D indexing within 256 bytes keeps absolute indexed access") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &ubyte[16][16] screen = $0400
+                &ubyte result1 = $0300
+                &ubyte result2 = $0301
+                &ubyte poweroff = $f203
+
+                sub start() {
+                    ubyte @shared row = 15
+                    ubyte @shared col = 15
+                    screen[2][3] = 11
+                    screen[row][col] = 22
+                    result1 = screen[2][3]
+                    result2 = screen[row][col]
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (target in listOf(C64Target(), Cx16Target())) {
+            for (optimize in listOf(false, true)) {
+                val compileResult = compileText(target, optimize, src, outputDir, writeAssembly=true)!!
+                val asmFile = compileResult.compilationOptions.outputDir.resolve(compileResult.compilerAst.name + ".asm")
+                val lines = Files.readAllLines(asmFile).map { it.trim() }
+                val start = lines.indexOfFirst { it.startsWith("p8s_start") && it.endsWith(".proc") }
+                start shouldNotBe -1
+                val end = lines.drop(start + 1).indexOf(".pend")
+                end shouldNotBe -1
+                val subroutine = lines.subList(start + 1, start + 1 + end)
+
+                subroutine.count { it.startsWith("sta") && it.contains("p8v_screen,y") } shouldBe if (optimize) 1 else 2
+                subroutine.count { it.startsWith("lda") && it.contains("p8v_screen,y") } shouldBe if (optimize) 1 else 2
+                subroutine.none { it.contains("(P8ZP_SCRATCH_W2)") } shouldBe true
+
+                val machine = compileResult.simulate()
+                machine.assertMemory(0x0423, 11)
+                machine.assertMemory(0x04ff, 22)
+                machine.assertMemory(0x0300, 11)
+                machine.assertMemory(0x0301, 22)
+            }
+        }
+    }
+
+    test("memory region 2D indexing supports regions larger than 256 bytes") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &ubyte[40][25] screen = $0400
+                &ubyte result1 = $0300
+                &ubyte result2 = $0301
+                &ubyte result3 = $0302
+                &ubyte poweroff = $f203
+
+                sub start() {
+                    uword @shared row = 20
+                    uword @shared col = 1
+                    ubyte @shared brow = 20
+                    ubyte @shared bcol = 0
+                    screen[4][6] = 11
+                    screen[row][col] = 22
+                    screen[brow][bcol] = 33
+                    result1 = screen[4][6]
+                    result2 = screen[row][col]
+                    result3 = screen[brow][bcol]
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (target in listOf(C64Target(), Cx16Target())) {
+            for (optimize in listOf(false, true)) {
+                val compileResult = compileText(target, optimize, src, outputDir, writeAssembly=true)!!
+                val asmFile = compileResult.compilationOptions.outputDir.resolve(compileResult.compilerAst.name + ".asm")
+                val lines = Files.readAllLines(asmFile).map { it.trim() }
+                val start = lines.indexOfFirst { it.startsWith("p8s_start") && it.endsWith(".proc") }
+                start shouldNotBe -1
+                val end = lines.drop(start + 1).indexOf(".pend")
+                end shouldNotBe -1
+                val subroutine = lines.subList(start + 1, start + 1 + end)
+
+                subroutine.any { it.startsWith("sta") && it.contains("(P8ZP_SCRATCH_W2)") } shouldBe true
+                subroutine.any { it.startsWith("lda") && it.contains("(P8ZP_SCRATCH_W2)") } shouldBe true
+
+                val machine = compileResult.simulate(maxCycles = 2_000_000)
+                machine.assertMemory(0x046a, 11)
+                machine.assertMemory(0x05f5, 22)
+                machine.assertMemory(0x05f4, 33)
+                machine.assertMemory(0x0300, 11)
+                machine.assertMemory(0x0301, 22)
+                machine.assertMemory(0x0302, 33)
+            }
         }
     }
 
@@ -2294,27 +2772,661 @@ class TestExecution6502 : FunSpec({
     }
 
     test("signed divmod and remainder (byte, word) on classic 6502 codegen") {
-        val (src, expected) = buildSignedDivmodProgram(signedDivmodByteCases, signedDivmodWordCases, emptyList())
+        val [src, expected] = buildSignedDivmodProgram(signedDivmodByteCases, signedDivmodWordCases, emptyList())
         val result = compileText(Cx16Target(), true, src, outputDir, newCodegen = false)!!
         checkSignedDivmodResults(result, expected)
     }
 
     test("signed divmod and remainder (byte, word) on new 6502 codegen") {
-        val (src, expected) = buildSignedDivmodProgram(signedDivmodByteCases, signedDivmodWordCases, emptyList())
+        val [src, expected] = buildSignedDivmodProgram(signedDivmodByteCases, signedDivmodWordCases, emptyList())
         val result = compileText(Cx16Target(), true, src, outputDir, newCodegen = true)!!
         checkSignedDivmodResults(result, expected)
     }
 
     test("signed long remainder (% and %=) on classic 6502 codegen") {
-        val (src, expected) = buildSignedDivmodProgram(emptyList(), emptyList(), signedDivmodLongCases)
+        val [src, expected] = buildSignedDivmodProgram(emptyList(), emptyList(), signedDivmodLongCases)
         val result = compileText(Cx16Target(), true, src, outputDir, newCodegen = false)!!
         checkSignedDivmodResults(result, expected)
     }
 
     test("signed long remainder (% and %=) on new 6502 codegen") {
-        val (src, expected) = buildSignedDivmodProgram(emptyList(), emptyList(), signedDivmodLongCases)
+        val [src, expected] = buildSignedDivmodProgram(emptyList(), emptyList(), signedDivmodLongCases)
         val result = compileText(Cx16Target(), true, src, outputDir, newCodegen = true)!!
         checkSignedDivmodResults(result, expected)
+    }
+
+    test("branch-chained compound conditions on classic 6502 codegen") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &ubyte @shared r_fail = $0340
+                &ubyte @shared r_flag = $0341
+                ubyte @shared a, b, c, got, exp, calls
+
+                sub bump() -> ubyte {
+                    calls += 1
+                    return 0
+                }
+
+                sub start() {
+                    r_fail = 0
+                    for a in 0 to 3 {
+                        for b in 0 to 3 {
+                            for c in 0 to 3 {
+                                ; (a==1 or b==2) and c==3
+                                if (a == 1 or b == 2) and c == 3
+                                    got = 1
+                                else
+                                    got = 0
+                                exp = 0
+                                if c == 3 {
+                                    if a == 1  exp = 1
+                                    if b == 2  exp = 1
+                                }
+                                if got != exp  r_fail = 1
+
+                                ; not (a==2 and b==3)
+                                if not (a == 2 and b == 3)
+                                    got = 1
+                                else
+                                    got = 0
+                                exp = 1
+                                if a == 2 {
+                                    if b == 3  exp = 0
+                                }
+                                if got != exp  r_fail = 2
+
+                                ; a==0 and b==0 or c==1
+                                if a == 0 and b == 0 or c == 1
+                                    got = 1
+                                else
+                                    got = 0
+                                exp = 0
+                                if c == 1  exp = 1
+                                if a == 0 {
+                                    if b == 0  exp = 1
+                                }
+                                if got != exp  r_fail = 3
+                            }
+                        }
+                    }
+
+                    ; the right operand must not be evaluated when the left one decides
+                    calls = 0
+                    a = 0
+                    if a == 9 and bump() == 0  r_flag = 1
+                    if calls != 0  r_fail = 4
+                    a = 9
+                    if a == 9 and bump() == 0  r_flag = 2
+                    if calls != 1  r_fail = 5
+                }
+            }
+        """.trimIndent()
+        val result = compileText(C64Target(), true, src, outputDir, newCodegen = false)!!
+        val machine = result.simulate(maxCycles = 1000000)
+        machine.assertMemory(0x0340, 0)
+        machine.assertMemory(0x0341, 2)
+    }
+
+    test("branch-chained compound conditions: word, long, bit-test and goto paths") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                &ubyte @shared r_fail = $0340
+                ubyte @shared x
+                uword @shared w1, w2
+                long @shared l1, l2
+
+                sub start() {
+                    r_fail = 0
+                    w1 = 10
+                    w2 = 20
+                    l1 = 100
+                    l2 = 200
+
+                    ; word comparison leaves
+                    x = 0
+                    if w1 == 10 and w2 == 20  x = 1
+                    if x != 1  r_fail = 1
+                    if w1 < w2 or w2 == 0  x = 2
+                    if x != 2  r_fail = 2
+
+                    ; long comparison leaves
+                    x = 0
+                    if l1 == 100 and l2 == 200  x = 3
+                    if x != 3  r_fail = 3
+                    if l1 < l2 or l2 == 0  x = 4
+                    if x != 4  r_fail = 4
+
+                    ; BIT-test leaves (bit 7 via N, bit 6 via V)
+                    x = $80
+                    if (x & 128) != 0 and w1 == 10  x = 5
+                    if x != 5  r_fail = 5
+                    x = $40
+                    if (x & 64) != 0 or w2 == 99  x = 6
+                    if x != 6  r_fail = 6
+
+                    ; deeper mixed nesting with a negation inside
+                    x = 0
+                    if (w1 == 10 or w2 == 99) and (l1 == 100 or (l2 == 200 and not (x == 1)))  x = 7
+                    if x != 7  r_fail = 7
+
+                    ; jump-after-if path: single-goto if bodies chain to the goto target
+                    x = 0
+                    if w1 == 10 and w2 == 20  goto word_ok
+                    x = 99
+                word_ok:
+                    if x != 0  r_fail = 8
+
+                    x = 0
+                    if w1 == 10 or w2 == 99  goto or_ok
+                    x = 99
+                or_ok:
+                    if x != 0  r_fail = 9
+
+                    x = 0
+                    if not (w1 == 99 and w2 == 20)  goto not_ok
+                    x = 99
+                not_ok:
+                    if x != 0  r_fail = 10
+                }
+            }
+        """.trimIndent()
+        val result = compileText(C64Target(), true, src, outputDir, newCodegen = false)!!
+        val machine = result.simulate(maxCycles = 1000000)
+        machine.assertMemory(0x0340, 0)
+    }
+
+    test("branch-chained float comparison keeps the branch chain in generated assembly") {
+        // ksim65 cannot execute the floats library (it calls KERNAL ROM routines), so check the emitted code.
+        val src = $$"""
+            %import floats
+            %option no_sysinit
+            %launcher none
+            %address $1000
+
+            main {
+                float @shared f1, f2
+                ubyte @shared x
+                sub start() {
+                    x = 0
+                    if f1 < f2 or x == 9  x = 1
+                }
+            }
+        """.trimIndent()
+        val result = compileText(C64Target(), true, src, outputDir, newCodegen = false, writeAssembly = true)!!
+        val asmFile = result.compilationOptions.outputDir.resolve(result.compilerAst.name + ".asm")
+        val lines = asmFile.readText().lines().map { it.trim() }
+        lines.any { it.startsWith("bne ") && it.endsWith("_or") } shouldBe true
+        lines.any { it == "jsr  floats.vars_less_f" } shouldBe true
+    }
+
+    test("word multiply by constant library routines (classic 6502 codegen)") {
+        // every constant routine is checked against the generic multiply_words with the
+        // same factor, over both halves of the word (a, a<<8 + a)
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            main {
+                &ubyte @shared fail = $0340
+                uword @shared w, kvar, r1, r2
+                ubyte @shared a
+
+                sub checkall(uword w2) {
+                    w = w2
+                    kvar = 10
+                    r1 = w * 10
+                    r2 = w * kvar
+                    if r1 != r2 and fail == 0  fail = 1
+                    kvar = 12
+                    r1 = w * 12
+                    r2 = w * kvar
+                    if r1 != r2 and fail == 0  fail = 2
+                    kvar = 14
+                    r1 = w * 14
+                    r2 = w * kvar
+                    if r1 != r2 and fail == 0  fail = 3
+                    kvar = 25
+                    r1 = w * 25
+                    r2 = w * kvar
+                    if r1 != r2 and fail == 0  fail = 4
+                    kvar = 40
+                    r1 = w * 40
+                    r2 = w * kvar
+                    if r1 != r2 and fail == 0  fail = 5
+                    kvar = 50
+                    r1 = w * 50
+                    r2 = w * kvar
+                    if r1 != r2 and fail == 0  fail = 6
+                    kvar = 80
+                    r1 = w * 80
+                    r2 = w * kvar
+                    if r1 != r2 and fail == 0  fail = 7
+                    kvar = 100
+                    r1 = w * 100
+                    r2 = w * kvar
+                    if r1 != r2 and fail == 0  fail = 8
+                }
+
+                sub start() {
+                    fail = 0
+                    for a in 0 to 255 {
+                        checkall(a as uword)
+                        checkall(((a as uword) << 8) + a)
+                    }
+                }
+            }
+        """.trimIndent()
+        val result = compileText(C64Target(), true, src, outputDir, newCodegen = false)!!
+        val machine = result.simulate(maxCycles = 5000000)
+        machine.assertMemory(0x0340, 0)
+    }
+
+    test("byte divide by constant library routines (classic 6502 codegen)") {
+        // every constant divisor is checked against the generic divmod_ub_asm for all 256 dividends,
+        // through both the '/' expression path and the '/=' in-place path
+        val divisors = listOf(3,5,6,7,9,10,11,12,13,14,15,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,40,60)
+        val checks = divisors.joinToString("\n") { k ->
+            """
+                kvar = $k
+                r1 = x / $k
+                r2 = x / kvar
+                if r1 != r2 and fail == 0  fail = $k
+                x2 = x
+                x2 /= $k
+                if x2 != r2 and fail == 0  fail = 200
+                r1 = x % $k
+                r2 = x % kvar
+                if r1 != r2 and fail == 0  fail = $k
+                x2 = x
+                x2 %= $k
+                if x2 != r2 and fail == 0  fail = 200
+                q1, r1 = divmod(x, $k)
+                q2, r2 = divmod(x, kvar)
+                if (q1 != q2 or r1 != r2) and fail == 0  fail = $k
+            """.trimIndent()
+        }
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            main {
+                &ubyte @shared fail = $0340
+                ubyte @shared x, x2, kvar, r1, r2, q1, q2
+
+                sub checkall() {
+                    $${checks}
+                }
+
+                sub start() {
+                    fail = 0
+                    for x in 0 to 255 {
+                        checkall()
+                    }
+                }
+            }
+        """.trimIndent()
+        val result = compileText(C64Target(), true, src, outputDir, newCodegen = false)!!
+        val machine = result.simulate(maxCycles = 20000000)
+        machine.assertMemory(0x0340, 0)
+    }
+
+    test("multiplication by constant 0 or 1 with -noopt gives correct results") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            main {
+                &ubyte poweroff = $f203
+                &ubyte byte0 = $02
+                &ubyte byte1 = $03
+                &uword word0 = $04
+                &uword word1 = $06
+                &long long0 = $08
+                &long long1 = $0c
+                ubyte @shared y = 7
+                uword @shared wy = 1000
+                long @shared ly = 100000
+
+                sub start() {
+                    ubyte b
+                    uword w
+                    long l
+                    b = y * 0
+                    byte0 = b
+                    b = y * 1
+                    byte1 = b
+                    w = wy * 0
+                    word0 = w
+                    w = wy * 1
+                    word1 = w
+                    l = ly * 0
+                    long0 = l
+                    l = ly * 1
+                    long1 = l
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (target in listOf(C64Target(), Cx16Target())) {
+            val compileResult = compileText(target, false, src, outputDir)!!
+            val machine = compileResult.simulate()
+            machine.assertMemory(0x02, 0)
+            machine.assertMemory(0x03, 7)
+            machine.assertMemory(0x04, 0)
+            machine.assertMemory(0x05, 0)
+            machine.assertMemory(0x06, 1000 and 0xff)
+            machine.assertMemory(0x07, 1000 shr 8)
+            repeat(4) { i -> machine.assertMemory(0x08 + i, 0) }
+            machine.assertMemory(0x0c, 0xa0)
+            machine.assertMemory(0x0d, 0x86)
+            machine.assertMemory(0x0e, 0x01)
+            machine.assertMemory(0x0f, 0x00)
+        }
+    }
+
+    test("long first return value does not overlap following byte and word return registers") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            main {
+                &ubyte poweroff = $f203
+                &long resultL = $02
+                &ubyte resultB = $06
+                &uword resultW = $08
+                long @shared gin_l = 300
+                ubyte @shared gin_b = 7
+                uword @shared gin_w = 1000
+                ubyte @shared side
+
+                sub returnLongByte(ubyte k) -> long, ubyte {
+                    side = k
+                    return gin_l, gin_b
+                }
+                sub returnLongWord(ubyte k) -> long, uword {
+                    side = k
+                    return gin_l, gin_w
+                }
+
+                sub start() {
+                    long l
+                    ubyte b
+                    uword w
+                    l, b = returnLongByte(1)
+                    resultL = l
+                    resultB = b
+                    l, w = returnLongWord(2)
+                    resultL = l
+                    resultW = w
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+
+        for (newCodegen in listOf(false, true)) {
+            for (optimize in listOf(false, true)) {
+                val compileResult = compileText(Cx16Target(), optimize, src, outputDir, newCodegen = newCodegen)!!
+                val machine = compileResult.simulate()
+                machine.assertMemory(0x02, 0x2c)
+                machine.assertMemory(0x03, 0x01)
+                machine.assertMemory(0x04, 0x00)
+                machine.assertMemory(0x05, 0x00)
+                machine.assertMemory(0x06, 7)
+                machine.assertMemory(0x08, 0xe8)
+                machine.assertMemory(0x09, 0x03)
+            }
+        }
+    }
+    test("for loops over struct field arrays run on 6502") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            main {
+                &ubyte poweroff = $f203
+                &ubyte totalDirect = $02
+                &ubyte totalPtr = $03
+                struct S { ubyte[4] arr }
+                S @shared direct = [[1, 2, 3, 4]]
+                S @shared backing = [[5, 6, 7, 8]]
+                ^^S @shared ptr
+
+                sub start() {
+                    ubyte v
+                    ptr = &backing
+                    totalDirect = 0
+                    totalPtr = 0
+                    for v in direct.arr {
+                        totalDirect += v
+                    }
+                    for v in ptr.arr {
+                        totalPtr += v
+                    }
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+        for (newCodegen in listOf(false, true)) {
+            val compileResult = compileText(Cx16Target(), true, src, outputDir, newCodegen = newCodegen)!!
+            val machine = compileResult.simulate()
+            machine.assertMemory(0x02, 10)
+            machine.assertMemory(0x03, 26)
+        }
+    }
+
+    test("swap on mixed variable, pointer deref and struct field expressions") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            main {
+                struct Point { ubyte x  uword y }
+                Point @shared p
+                &ubyte poweroff = $f203
+                &ubyte outA = $02
+                &ubyte outB = $03
+                &uword outW1 = $04
+                &uword outW2 = $06
+                &ubyte outA2 = $08
+                &uword outW3 = $0a
+                &ubyte outPX = $0c
+                &uword outPY = $0e
+
+                sub start() {
+                    ubyte @shared a = 17
+                    ubyte @shared b = 99
+                    uword @shared w1 = 1000
+                    uword @shared w2 = 2000
+                    ^^ubyte @shared bp
+                    ^^uword @shared wp
+
+                    bp = &b
+                    swap(a, bp^^)
+                    outA = a
+                    outB = b
+                    swap(bp^^, a)
+                    outA = a
+                    outB = b
+
+                    wp = &w2
+                    swap(w1, wp^^)
+                    outW1 = w1
+                    outW2 = w2
+
+                    p.x = 5
+                    p.y = 3000
+                    a = 7
+                    w1 = 4000
+                    swap(a, p.x)
+                    swap(p.x, a)
+                    outA2 = a
+                    outPX = p.x
+                    swap(w1, p.y)
+                    swap(p.y, w1)
+                    outW3 = w1
+                    outPY = p.y
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+        for (target in listOf(C64Target(), Cx16Target())) {
+            val compileResult = compileText(target, true, src, outputDir)!!
+            val machine = compileResult.simulate()
+            machine.assertMemory(0x02, 17)
+            machine.assertMemory(0x03, 99)
+            machine.assertMemory(0x04, 2000 and 0xff)
+            machine.assertMemory(0x05, 2000 shr 8)
+            machine.assertMemory(0x06, 1000 and 0xff)
+            machine.assertMemory(0x07, 1000 shr 8)
+            machine.assertMemory(0x08, 7)
+            machine.assertMemory(0x0a, 4000 and 0xff)
+            machine.assertMemory(0x0b, 4000 shr 8)
+            machine.assertMemory(0x0c, 5)
+            machine.assertMemory(0x0e, 3000 and 0xff)
+            machine.assertMemory(0x0f, 3000 shr 8)
+        }
+    }
+
+    test("struct field array non-byte variable-index read") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            main {
+                struct S {
+                    ubyte[4] pad
+                    uword[4] warr
+                    long[4] larr
+                }
+                S @shared s
+                &uword outW1 = $02
+                &uword outW2 = $04
+                &long outL1 = $06
+                &long outL2 = $0a
+                sub start() {
+                    ubyte @shared i
+                    uword @shared w1, w2
+                    long @shared l1, l2
+                    i = 2
+                    s.warr[0] = 100
+                    s.warr[2] = 300
+                    s.warr[3] = 400
+                    w1 = s.warr[i]
+                    w2 = s.warr[i+1]
+                    s.larr[0] = 10000
+                    s.larr[2] = 123456
+                    s.larr[3] = 654321
+                    l1 = s.larr[i]
+                    l2 = s.larr[i+1]
+                    outW1 = w1
+                    outW2 = w2
+                    outL1 = l1
+                    outL2 = l2
+                }
+            }
+        """.trimIndent()
+        for (target in listOf(C64Target(), Cx16Target())) {
+            val compileResult = compileText(target, true, src, outputDir)!!
+            val machine = compileResult.simulate()
+            machine.assertMemory(0x02, 300 and 0xff)
+            machine.assertMemory(0x03, 300 shr 8)
+            machine.assertMemory(0x04, 400 and 0xff)
+            machine.assertMemory(0x05, 400 shr 8)
+            machine.assertMemory(0x06, 123456 and 0xff)
+            machine.assertMemory(0x07, (123456 shr 8) and 0xff)
+            machine.assertMemory(0x08, (123456 shr 16) and 0xff)
+            machine.assertMemory(0x09, 0)
+            machine.assertMemory(0x0a, 654321 and 0xff)
+            machine.assertMemory(0x0b, (654321 shr 8) and 0xff)
+            machine.assertMemory(0x0c, (654321 shr 16) and 0xff)
+            machine.assertMemory(0x0d, 0)
+        }
+    }
+
+    test("indexed struct field store through a pointer over a byte array") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            main {
+                struct Point { ubyte x  uword y }
+                &ubyte poweroff = $f203
+                &ubyte outX = $02
+                &uword outY = $04
+                ^^Point @shared pts
+                ubyte[8] @shared buf
+
+                sub start() {
+                    pts = &buf as ^^Point
+                    pts[1].x = $55
+                    pts[1].y = $1234
+                    outX = pts[1].x
+                    outY = pts[1].y
+                    poweroff = 1
+                }
+            }
+        """.trimIndent()
+        for (target in listOf(C64Target(), Cx16Target())) {
+            val compileResult = compileText(target, true, src, outputDir)!!
+            val machine = compileResult.simulate()
+            machine.assertMemory(0x02, 0x55)
+            machine.assertMemory(0x04, 0x34)
+            machine.assertMemory(0x05, 0x12)
+        }
+    }
+
+    test("long copy between pointer-indexed struct field arrays with variable indices") {
+        // regression: the source long was clobbered by the target address computation
+        // because both used P8ZP_SCRATCH_W1
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            main {
+                struct S {
+                    long[4] larr
+                }
+                ^^S @shared sp
+                ^^S @shared sq
+                S @shared sa
+                S @shared sb
+                ubyte @shared i, j
+                &long out1 = $0300
+                &long out2 = $0304
+                sub start() {
+                    sp = &sa as ^^S
+                    sq = &sb as ^^S
+                    i = 1
+                    j = 2
+                    sa.larr[1] = $11223344
+                    sb.larr[0] = sp.larr[i]
+                    sq.larr[j] = sp.larr[i]
+                    out1 = sb.larr[0]
+                    out2 = sb.larr[2]
+                }
+            }
+        """.trimIndent()
+        for (target in listOf(C64Target(), Cx16Target())) {
+            val compileResult = compileText(target, true, src, outputDir)!!
+            val machine = compileResult.simulate()
+            machine.assertMemory(0x0300, 0x44)
+            machine.assertMemory(0x0301, 0x33)
+            machine.assertMemory(0x0302, 0x22)
+            machine.assertMemory(0x0303, 0x11)
+            machine.assertMemory(0x0304, 0x44)
+            machine.assertMemory(0x0305, 0x33)
+            machine.assertMemory(0x0306, 0x22)
+            machine.assertMemory(0x0307, 0x11)
+        }
     }
 })
 
@@ -2396,7 +3508,7 @@ private fun buildSignedDivmodProgram(
         line("$name = $expr")
     }
 
-    byteCases.forEachIndexed { i, (a, b) ->
+    byteCases.forEachIndexed { i, [a, b] ->
         val av = "a$i"
         val bv = "b$i"
         vars.appendLine("        byte @shared $av = 0")
@@ -2441,7 +3553,7 @@ private fun buildSignedDivmodProgram(
         }
     }
 
-    wordCases.forEachIndexed { i, (a, b) ->
+    wordCases.forEachIndexed { i, [a, b] ->
         val av = "wa$i"
         val bv = "wb$i"
         vars.appendLine("        word @shared $av = 0")
@@ -2502,7 +3614,7 @@ private fun buildSignedDivmodProgram(
         storeWord("lsw(lr)", (r and 0xffff).toInt(), "uword")
         storeWord("msw(lr)", ((r shr 16) and 0xffff).toInt(), "uword")
     }
-    longCases.forEachIndexed { i, (a, b) ->
+    longCases.forEachIndexed { i, [a, b] ->
         val av = "la$i"
         val bv = "lb$i"
         vars.appendLine("        long @shared $av = 0")

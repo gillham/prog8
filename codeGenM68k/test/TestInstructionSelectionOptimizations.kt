@@ -230,6 +230,35 @@ class TestInstructionSelectionOptimizations : FunSpec({
         sub.none { it.startsWith("movea.l  a2,") } shouldBe true
     }
 
+    test("CALLFAR schedules hardware argument moves before overlapping immediate arguments") {
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-callfar-scheduling"),
+            listOf(
+                IRInstructions.call(
+                    Opcode.CALLFAR,
+                    CallSite(
+                        CallTarget.AmigaLibrary(library = 2, lvo = -42, name = "dos.Read"),
+                        arguments = listOf(
+                            Calls.argument(
+                                ImmediateOperand.SymbolAddress("main.buffer"),
+                                CallLocation.HardwareRegister(CallingConventionSlot(12))
+                            ),
+                            hwArg(1, IRDataType.LONG, 13)
+                        )
+                    )
+                )
+            ),
+            target = Amiga500Target(),
+            regAllocation = mapOf(VirtualRegister.int(1) to "d2")
+        )
+        val sub = lines.subroutineLines()
+        val moveToD3 = sub.indexOf("move.l  d2,d3")
+        val loadImmediateD2 = sub.indexOf("move.l  #main.buffer,d2")
+        moveToD3 shouldBeGreaterThan -1
+        loadImmediateD2 shouldBeGreaterThan moveToD3
+        sub.any { it.startsWith("jsr") && it.contains("dos.Read") } shouldBe true
+    }
+
     test("byte and word extraction uses direct register-file loads") {
         val lines = generateAsm(
             tempRoot.resolve("test-m68k-extract"),
@@ -297,7 +326,7 @@ class TestInstructionSelectionOptimizations : FunSpec({
 
         lines.count { it.startsWith("lsr") } shouldBe 0
         val sub = lines.subroutineLines()
-        sub.count { it.startsWith("move.b  ") && !it.operandIsHardwareRegister() && it.endsWith(",d0") } shouldBe 2
+        sub.count { it.startsWith("move.b  ") && !it.operandIsHardwareRegister() } shouldBe 2
     }
 
     test("forwards an immediate load into a following hardware-register call argument") {
@@ -1572,6 +1601,88 @@ class TestInstructionSelectionOptimizations : FunSpec({
         lines.count { it.contains("(a0,d0.w*") } shouldBe 0
     }
 
+    test("indirect indexed memory lowering uses pointer base and scaled index on 68020") {
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-indirect-indexed-68020"),
+            listOf(
+                IRInstructions.loadMemory(Opcode.LOADI, IRDataType.WORD, 6, IRMemory.indirectIndexed(4, 3, IRDataType.WORD, scale = 2, displacement = 4)),
+                IRInstructions.storeMemory(Opcode.STOREI, IRDataType.BYTE, 8, IRMemory.indirectIndexed(4, 3, IRDataType.WORD, scale = 4)),
+                IRInstructions.storeZero(Opcode.STOREZI, IRDataType.BYTE, IRMemory.indirectIndexed(4, 3, IRDataType.WORD, scale = 8))
+            )
+        )
+
+        lines.any { it.startsWith("movea.l  ") && it.endsWith(",a0") } shouldBe true
+        lines.any { it.startsWith("move.w  ") && it.endsWith(",d0") } shouldBe true
+        lines.any { it.startsWith("move.w  (4,a0,d0.l*2),") } shouldBe true
+        lines.any { it.endsWith(",(a0,d0.l*4)") } shouldBe true
+        lines.any { it == "clr.b  (a0,d0.l*8)" } shouldBe true
+        lines.none { it.contains(".w*") || it.contains(",d0.w") } shouldBe true
+    }
+
+    test("indirect indexed memory lowering uses allocated pointer and index registers") {
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-indirect-indexed-allocated"),
+            listOf(
+                IRInstructions.loadMemory(Opcode.LOADI, IRDataType.WORD, 6, IRMemory.indirectIndexed(4, 3, IRDataType.WORD, scale = 2, displacement = 4)),
+                IRInstructions.storeMemory(Opcode.STOREI, IRDataType.BYTE, 8, IRMemory.indirectIndexed(4, 3, IRDataType.WORD, scale = 4)),
+                IRInstructions.storeZero(Opcode.STOREZI, IRDataType.BYTE, IRMemory.indirectIndexed(4, 3, IRDataType.WORD, scale = 8))
+            ),
+            regAllocation = mapOf(VirtualRegister.int(4) to "a2", VirtualRegister.int(3) to "d3")
+        )
+
+        lines.any { it.startsWith("move.w  d3") && it.endsWith(",d0") } shouldBe true
+        lines.any { it.startsWith("move.w  (4,a2,d0.l*2),") } shouldBe true
+        lines.any { it.endsWith(",(a2,d0.l*4)") } shouldBe true
+        lines.any { it == "clr.b  (a2,d0.l*8)" } shouldBe true
+        lines.none { it.startsWith("movea.l") } shouldBe true
+        lines.none { it.contains(".w*") || it.contains("d3.l") || it.contains("d3.w") } shouldBe true
+    }
+
+    test("indirect indexed memory scales manually and adjusts large offsets on 68000") {
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-indirect-indexed-68000"),
+            listOf(
+                IRInstructions.loadMemory(Opcode.LOADI, IRDataType.WORD, 6, IRMemory.indirectIndexed(4, 3, IRDataType.WORD, scale = 2, displacement = 4)),
+                IRInstructions.storeMemory(Opcode.STOREI, IRDataType.BYTE, 8, IRMemory.indirectIndexed(4, 3, IRDataType.WORD, scale = 2, displacement = 400))
+            ),
+            target = Amiga500Target()
+        )
+
+        lines.any { it == "add.l  d0,d0" } shouldBe true
+        lines.any { it.startsWith("move.w  (4,a0,d0.l),") } shouldBe true
+        lines.any { it == "lea  (400,a0),a0" } shouldBe true
+        lines.any { it.endsWith(",(a0,d0.l)") } shouldBe true
+        lines.none { it.contains(".w)") || it.contains(".w*") } shouldBe true
+    }
+
+    test("indirect indexed memory on 68000 multiplies a zero-extended word index without sign extension") {
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-indirect-indexed-68000-scale"),
+            listOf(
+                IRInstructions.loadMemory(Opcode.LOADI, IRDataType.WORD, 6, IRMemory.indirectIndexed(4, 3, IRDataType.WORD, scale = 10))
+            ),
+            target = Amiga500Target(),
+            regAllocation = mapOf(VirtualRegister.int(4) to "a2", VirtualRegister.int(3) to "d3")
+        )
+
+        lines.any { it == "moveq  #0,d0" || it == "moveq  #0, d0" } shouldBe true
+        lines.any { it == "mulu.w  #10,d0" || it == "mulu.w  #10, d0" } shouldBe true
+        lines.any { it.contains("(a2,d0.l)") } shouldBe true
+        lines.none { it.contains(".w)") || it.contains(".w*") } shouldBe true
+    }
+
+    test("indirect indexed memory lowering handles floating point loads") {
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-indirect-indexed-float"),
+            listOf(
+                IRInstructions.loadMemory(Opcode.LOADI, IRDataType.FLOAT, 1, IRMemory.indirectIndexed(2, 3, IRDataType.WORD, scale = 4))
+            ),
+            regAllocation = mapOf(VirtualRegister.int(2) to "a2", VirtualRegister.int(3) to "d3")
+        )
+
+        lines.any { it == "fmove.s  (0,a2,d0.l*4),fp0" } shouldBe true
+    }
+
     test("indirect memory lowering picks displacement addressing or explicit pointer adjustment") {
         val lines = generateAsm(
             tempRoot.resolve("test-m68k-indirect-displacement"),
@@ -1925,14 +2036,42 @@ class TestInstructionSelectionOptimizations : FunSpec({
         lines.count { it == "lsr.w  #1,d0" } shouldBe 0
     }
 
-    test("large constant shifts use moveq when the count fits") {
+    test("immediate shifts 9 to 15 split into two immediate shifts") {
         val lines = generateAsm(
-            tempRoot.resolve("test-m68k-large-shift-moveq"),
-            listOf(IRInstructions.binaryImmediate(Opcode.LSLI, IRDataType.LONG, 1, 12))
+            tempRoot.resolve("test-m68k-split-shift"),
+            listOf(
+                IRInstructions.binaryImmediate(Opcode.LSLI, IRDataType.LONG, 1, 12),
+                IRInstructions.binaryImmediate(Opcode.ASRI, IRDataType.WORD, 2, 15)
+            )
         )
 
-        lines.count { it == "moveq  #12,d1" } shouldBe 1
-        lines.count { it == "move.w  #12,d1" } shouldBe 0
+        lines.count { it == "lsl.l  #8,d0" } shouldBe 1
+        lines.count { it == "lsl.l  #4,d0" } shouldBe 1
+        lines.count { it == "asr.w  #8,d0" } shouldBe 1
+        lines.count { it == "asr.w  #7,d0" } shouldBe 1
+        lines.none { it.contains("d1") } shouldBe true
+    }
+
+    test("immediate shifts 9 to 15 split on an allocated data register") {
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-split-shift-allocated"),
+            listOf(IRInstructions.binaryImmediate(Opcode.LSRI, IRDataType.LONG, 1, 12)),
+            regAllocation = mapOf(VirtualRegister.int(1) to "d2")
+        )
+
+        lines.count { it == "lsr.l  #8,d2" } shouldBe 1
+        lines.count { it == "lsr.l  #4,d2" } shouldBe 1
+        lines.none { it.contains("d1") } shouldBe true
+    }
+
+    test("large constant shifts above 15 use moveq when the count fits") {
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-large-shift-moveq"),
+            listOf(IRInstructions.binaryImmediate(Opcode.LSLI, IRDataType.LONG, 1, 20))
+        )
+
+        lines.count { it == "moveq  #20,d1" } shouldBe 1
+        lines.count { it == "move.w  #20,d1" } shouldBe 0
         lines.count { it == "lsl.l  d1,d0" } shouldBe 1
     }
 
@@ -2019,14 +2158,96 @@ class TestInstructionSelectionOptimizations : FunSpec({
     }
 
     test("keeps a flag-setting self-move") {
-        // `move.l d0,d0` sets flags like `tst.l d0`: removing it needs a
-        // liveness proof this pass does not attempt.
+        // `move.l d0,d0` sets flags like `tst.l d0`, and the branch reads them.
         val lines = mutableListOf(
             "    move.l  d0,d0",
             "    beq     somewhere"
         )
         optimizeAssembly(lines)
         lines.any { it.contains("move.l  d0,d0") } shouldBe true
+    }
+
+    test("drops a data self-move when its flags are dead") {
+        val lines = mutableListOf(
+            "    move.l  d0,d0",
+            "    move.l  d1,d2",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.l  d0,d0") } shouldBe false
+    }
+
+    test("keeps a data self-move before rts because flags may be returned") {
+        val lines = mutableListOf(
+            "    move.l  d0,d0",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.l  d0,d0") } shouldBe true
+    }
+
+    test("keeps a data self-move whose flags feed a multi-precision add") {
+        val lines = mutableListOf(
+            "    move.l  d0,d0",
+            "    addx.l  d2,d3",
+            "    beq     somewhere"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.l  d0,d0") } shouldBe true
+    }
+
+    test("keeps a data self-move when the following move reads the status register") {
+        val lines = mutableListOf(
+            "    move.l  d0,d0",
+            "    move.w  sr,d1",
+            "    beq     somewhere"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.l  d0,d0") } shouldBe true
+    }
+
+    test("keeps a data self-move before a variable-count shift") {
+        // A register shift by 0 leaves the CCR unchanged, so the branch can still
+        // observe the self-move's flags.
+        val lines = mutableListOf(
+            "    move.l  d0,d0",
+            "    lsr.w   d1,d2",
+            "    bcs     somewhere"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.l  d0,d0") } shouldBe true
+    }
+
+    test("keeps a data self-move before a call that may preserve flags") {
+        val lines = mutableListOf(
+            "    move.l  d0,d0",
+            "    jsr     helper",
+            "    beq     somewhere"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.l  d0,d0") } shouldBe true
+    }
+
+    test("keeps a data self-move when a callee may read incoming flags") {
+        val lines = mutableListOf(
+            "    move.l  d0,d0",
+            "    jsr     helper",
+            "    moveq   #0,d1",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.l  d0,d0") } shouldBe true
+    }
+
+    test("drops a data self-move before an instruction that overwrites flags") {
+        val lines = mutableListOf(
+            "    move.l  d2,d2",
+            "    move.l  d1,d3",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.l  d2,d2") } shouldBe false
+        lines.any { it.contains("move.l  d1,d3") } shouldBe true
     }
 
     test("keeps mirrors with pointer-advancing operands") {
@@ -2054,6 +2275,146 @@ class TestInstructionSelectionOptimizations : FunSpec({
         val lines = mutableListOf(
             "    move.l  Foo,d0",
             "    move.l  foo,d0",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.count { it.startsWith("    move.l") } shouldBe 2
+    }
+
+    // === staging move folding ===
+
+    test("folds a staging move from memory to frame slot") {
+        val lines = mutableListOf(
+            "    move.w  16(a5),d2",
+            "    move.w  d2,-18(a5)",
+            "    moveq  #0,d2",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.w  16(a5),-18(a5)" } shouldBe true
+        lines.none { it.trim() == "move.w  d2,-18(a5)" } shouldBe true
+        lines.any { it.trim() == "moveq  #0,d2" } shouldBe true
+    }
+
+    test("folds a staging move from memory to register and register to register") {
+        val lines = mutableListOf(
+            "    move.b  -8(a5),d3",
+            "    move.b  d3,d1",
+            "    moveq  #0,d3",
+            "    move.l  d0,d4",
+            "    move.l  d4,d5",
+            "    moveq  #0,d4",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.b  -8(a5),d1" } shouldBe true
+        lines.any { it.trim() == "move.l  d0,d5" } shouldBe true
+        lines.none { it.trim() == "move.b  d3,d1" || it.trim() == "move.l  d4,d5" } shouldBe true
+    }
+
+    test("folds a staging move from immediate to destination") {
+        val lines = mutableListOf(
+            "    move.l  #42,d1",
+            "    move.l  d1,-4(a5)",
+            "    moveq  #0,d1",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  #42,-4(a5)" } shouldBe true
+        lines.any { it.trim() == "moveq  #0,d1" } shouldBe true
+    }
+
+    test("folds memory-to-memory moves through disjoint autoincrement registers") {
+        val lines = mutableListOf(
+            "    move.b  (a0)+,d2",
+            "    move.b  d2,(a1)+",
+            "    moveq  #0,d2",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.b  (a0)+,(a1)+" } shouldBe true
+        lines.none { it.trim() == "move.b  d2,(a1)+" } shouldBe true
+    }
+
+    test("keeps staging move when the temporary may be a return value") {
+        val lines = mutableListOf(
+            "    move.l  source,d0",
+            "    move.l  d0,d1",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.count { it.startsWith("    move.l") } shouldBe 2
+    }
+
+    test("folds a three-move staging chain without dropping the final store") {
+        val lines = mutableListOf(
+            "    move.l  source,d0",
+            "    move.l  d0,d1",
+            "    move.l  d1,-4(a5)",
+            "    moveq  #0,d0",
+            "    moveq  #0,d1",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  source,-4(a5)" } shouldBe true
+        lines.count { it.trimStart().startsWith("move.l") } shouldBe 1
+    }
+
+    test("keeps staging move when the temporary is still live") {
+        val lines = mutableListOf(
+            "    move.w  16(a5),d2",
+            "    move.w  d2,-2(a5)",
+            "    move.w  d2,d0",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.count { it.contains("d2") } shouldBe 3
+    }
+
+    test("keeps staging move when the temporary addresses the destination") {
+        val lines = mutableListOf(
+            "    move.l  d0,d1",
+            "    move.l  d1,(a1,d1.l)",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.count { it.startsWith("    move.l") } shouldBe 2
+    }
+
+    test("keeps staging move when the second move is a branch target") {
+        val lines = mutableListOf(
+            "    move.w  d0,d1",
+            "somewhere:  move.w  d1,d2",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.count { it.contains("move.w") } shouldBe 2
+    }
+
+    test("keeps staging move through an overlapping autoincrement address register") {
+        val lines = mutableListOf(
+            "    move.l  (a0)+,d0",
+            "    move.l  d0,(a0)+",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.count { it.startsWith("    move.l") } shouldBe 2
+    }
+
+    test("keeps staging move through raw hardware addresses") {
+        val lines = mutableListOf(
+            "    move.w  \$dff180,d0",
+            "    move.w  d0,\$dff182",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.count { it.startsWith("    move.w") } shouldBe 2
+    }
+
+    test("keeps staging move to an address register") {
+        val lines = mutableListOf(
+            "    move.l  d0,d1",
+            "    move.l  d1,a2",
             "    rts"
         )
         optimizeAssembly(lines)
@@ -2206,6 +2567,21 @@ class TestInstructionSelectionOptimizations : FunSpec({
         lines.any { it.trim() == "move.l  d2,-(sp)" } shouldBe true
     }
 
+    test("keeps the pair when a self-move follows instead of killing the temp") {
+        val lines = mutableListOf(
+            "    move.l  #sym,d2",
+            "    move.l  d2,-8(a5)",
+            "    move.l  d2,d2",
+            "    movea.l  d2,a0",
+            "    jsr     helper",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  #sym,d2" } shouldBe true
+        lines.any { it.trim() == "move.l  d2,-8(a5)" } shouldBe true
+        lines.none { it.trim() == "move.l  #sym,-8(a5)" } shouldBe true
+    }
+
     test("keeps addi-form targets that cannot address An") {
         // `add.l d0,a2` is legal but `addi.l #4,a2` is not: keep the pair
         // (the `move.l #4` itself may still become `moveq` via 2.3).
@@ -2274,6 +2650,30 @@ class TestInstructionSelectionOptimizations : FunSpec({
         )
         optimizeAssembly(lines)
         lines.count { it.trimStart() == "moveq  #42,d0" } shouldBe 1
+    }
+
+    test("A5 keeps move.w when a self-move reads the longword") {
+        val lines = mutableListOf(
+            "    move.w  #42,d0",
+            "    move.l  d0,d0",
+            "    move.l  d0,d1",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trimStart() == "move.w  #42,d0" } shouldBe true
+        lines.none { it.trimStart() == "moveq  #42,d0" } shouldBe true
+    }
+
+    test("A5 keeps move.w when a read-modify-write reads the longword") {
+        val lines = mutableListOf(
+            "    move.w  #42,d0",
+            "    add.l  d0,d0",
+            "    move.l  d0,d1",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trimStart() == "move.w  #42,d0" } shouldBe true
+        lines.none { it.trimStart() == "moveq  #42,d0" } shouldBe true
     }
 
     test("A5 handles tab-separated operands") {
@@ -2425,6 +2825,34 @@ class TestInstructionSelectionOptimizations : FunSpec({
         lines.any { it.trim() == "add.b  #1,ccr" } shouldBe true
     }
 
+    test("rewrites address-register add/sub immediates to addq/subq or lea") {
+        val lines = mutableListOf(
+            "    adda.w  #8,a0",
+            "    add.l  #\$60,a1",
+            "    adda.l  #\$e00,a0",
+            "    suba.l  #\$e00,a1",
+            "    add.l  #4*3,a0",
+            "    sub.l  #-300,a2",
+            "    add.l  #-3,a2",
+            "    add.l  #40000,a0",
+            "    add.l  #0,a0",
+            "    add.w  #300,d4",
+            "    adda.l  #16,sp"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "addq.l  #8,a0" } shouldBe true
+        lines.any { it.trim() == "lea  (96,a1),a1" } shouldBe true
+        lines.any { it.trim() == "lea  (3584,a0),a0" } shouldBe true
+        lines.any { it.trim() == "lea  (-3584,a1),a1" } shouldBe true
+        lines.any { it.trim() == "lea  (12,a0),a0" } shouldBe true
+        lines.any { it.trim() == "lea  (300,a2),a2" } shouldBe true
+        lines.any { it.trim() == "subq.l  #3,a2" } shouldBe true
+        lines.any { it.trim() == "add.l  #40000,a0" } shouldBe true
+        lines.any { it.trim() == "add.l  #0,a0" } shouldBe true
+        lines.any { it.trim() == "add.w  #300,d4" } shouldBe true
+        lines.any { it.trim() == "lea  (16,sp),sp" } shouldBe true
+    }
+
     // === IR echo comments are opt-in via irComments (off by default) ===
     test("IR echo comments are omitted by default and kept with irComments") {
         val instructions = listOf(IRInstructions.load(IRDataType.WORD, 1, 42))
@@ -2458,12 +2886,71 @@ class TestInstructionSelectionOptimizations : FunSpec({
             "    move.b  -1(a5),d0",
             "    move.w  d0,d2",
             "    add.w  d0,d0",
-            "    move.b  -1(a5),d2",
+            "    move.w  -1(a5),d2",
             "    rts"
         )
         optimizeAssembly(lines)
         lines.none { it.trim() == "move.w  d0,d2" } shouldBe true
         lines.any { it.trim() == "moveq  #0,d0" } shouldBe true
+    }
+
+    test("keeps a zero-extend writeback whose register is only partially rewritten before rts") {
+        // the dropped writeback changed the low word; a later byte write leaves its upper
+        // byte observable in a returned register
+        val lines = mutableListOf(
+            "    moveq  #0,d0",
+            "    move.b  -1(a5),d0",
+            "    move.w  d0,d2",
+            "    add.w  d0,d0",
+            "    move.b  -1(a5),d2",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.w  d0,d2" } shouldBe true
+    }
+
+    test("keeps a staged move whose full-long value survives a partial rewrite before rts") {
+        // the dropped move wrote all four bytes of d0; clr.w only covers the low word, so
+        // the upper word stays observable in a returned register
+        val lines = mutableListOf(
+            "    move.l  a0,d0",
+            "    move.l  d0,d1",
+            "    clr.w   d0",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  a0,d0" } shouldBe true
+    }
+
+    test("keeps a staged move that is read as a call argument before any rewrite") {
+        // d1 is the second integer argument register: the callee reads the dropped write's value
+        val lines = mutableListOf(
+            "    move.l  a0,d1",
+            "    move.l  d1,d2",
+            "    jsr     takes.word",
+            "    lea     4(sp),sp",
+            "    moveq   #0,d1",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  a0,d1" } shouldBe true
+    }
+
+    test("does not use pea when the staged register is still the value at a call") {
+        // asmsub/extsub contracts can read any hardware register as an argument (@D2, ...),
+        // so the call-crossing scan must not cross while the dropped write's value is live
+        val lines = mutableListOf(
+            "    move.l  #p8v_vals,d2",
+            "    move.l  #16,d3",
+            "    move.l  d2,-(sp)",
+            "    jsr     takes.d2",
+            "    lea     4(sp),sp",
+            "    moveq   #0,d2",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  #p8v_vals,d2" } shouldBe true
+        lines.none { it.trim() == "pea p8v_vals" } shouldBe true
     }
 
     test("keeps a zero-extend writeback whose register is read first") {
@@ -2511,9 +2998,9 @@ class TestInstructionSelectionOptimizations : FunSpec({
             "    move.l  #p8v_vals,d2",
             "    moveq  #16,d3",
             "    move.l  d2,-(sp)",
+            "    move.l  -8(a5),d2",
             "    bsr  f",
             "    lea  4(sp),sp",
-            "    move.b  -1(a5),d2",
             "    rts"
         )
         optimizeAssembly(lines)
@@ -2527,8 +3014,8 @@ class TestInstructionSelectionOptimizations : FunSpec({
             "    move.l  #p8v_vals,d2",
             "    moveq  #16,d3",
             "mypush:  move.l  d2,-(sp)    ; values",
+            "    move.l  -8(a5),d2",
             "    bsr  f",
-            "    move.b  -1(a5),d2",
             "    rts"
         )
         optimizeAssembly(lines)
@@ -2618,7 +3105,9 @@ class TestInstructionSelectionOptimizations : FunSpec({
             "    rts"
         )
         optimizeAssembly(lines)
-        lines.any { it.trim() == "move.l  d1,d2" } shouldBe true
+        lines.any { it.trim() == "move.l  a0,d2" } shouldBe true
+        lines.any { it.trim() == "add.l  d2,a3" } shouldBe true
+        lines.none { it.trim() == "move.l  d1,d2" } shouldBe true
     }
 
     test("keeps zero-extend writeback when home is only partially redefined") {
@@ -2738,5 +3227,601 @@ class TestInstructionSelectionOptimizations : FunSpec({
         lines.any { it == "move.l a2,d0" } shouldBe true
         lines.any { it == "eori.l #-2,d0" } shouldBe true
         lines.any { it == "move.l d0,a2" } shouldBe true
+    }
+
+    test("extending loads target an allocated data register directly (A.8)") {
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-extending-load-direct"),
+            listOf(
+                IRInstructions.loadMemory(Opcode.LOADMZ, IRDataType.BYTE, 1, IRMemory.direct("p8b_test.p8v_value")),
+                IRInstructions.loadMemory(Opcode.LOADMS, IRDataType.BYTE, 2, IRMemory.direct("p8b_test.p8v_other"))
+            ),
+            regAllocation = mapOf(
+                VirtualRegister.int(1) to "d2",
+                VirtualRegister.int(2) to "d3"
+            )
+        )
+        val sub = lines.subroutineLines()
+        sub.any { it == "moveq  #0,d2" } shouldBe true
+        sub.any { it == "move.b  p8b_test.p8v_value,d2" } shouldBe true
+        sub.any { it == "move.b  p8b_test.p8v_other,d3" } shouldBe true
+        sub.any { it == "ext.w  d3" } shouldBe true
+        sub.none { it == "move.w  d0,d2" || it == "move.w  d0,d3" } shouldBe true
+    }
+
+    test("constant indexed store writes the immediate directly (A.7)") {
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-constant-indexed-store"),
+            listOf(
+                IRInstructions.load(IRDataType.BYTE, 1, 99),
+                IRInstructions.storeMemory(
+                    Opcode.STOREX, IRDataType.BYTE, 1,
+                    IRMemory.indexed("p8b_test.p8v_arr", 3, IRDataType.WORD)
+                )
+            ),
+            regAllocation = mapOf(
+                VirtualRegister.int(1) to "d2",
+                VirtualRegister.int(3) to "d3"
+            )
+        )
+        val sub = lines.subroutineLines()
+        sub.any { it == "move.b  #99,(a0,d3.w)" } shouldBe true
+        sub.none { it == "move.b  #99,d2" } shouldBe true
+        sub.none { it.contains("d1") } shouldBe true
+    }
+
+    test("constant store whose value register is also the index is not folded") {
+        // r1 is both the stored value and the index of the same store: folding would
+        // suppress its load and leave the index uninitialized.
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-constant-store-same-index"),
+            listOf(
+                IRInstructions.load(IRDataType.WORD, 1, 99),
+                IRInstructions.storeMemory(
+                    Opcode.STOREX, IRDataType.WORD, 1,
+                    IRMemory.indexed("p8b_test.p8v_arr", 1, IRDataType.WORD)
+                )
+            ),
+            regAllocation = mapOf(
+                VirtualRegister.int(1) to "d2"
+            )
+        )
+        val sub = lines.subroutineLines()
+        sub.any { it == "move.w  #99,d2" } shouldBe true
+        sub.none { it == "move.w  #99,(a0,d2.w)" } shouldBe true
+        sub.any { it == "move.w  d1,(a0,d2.w)" } shouldBe true
+    }
+
+    test("stack call argument pushes directly from memory (A.10)") {
+        val directSite = callSite(
+            "test.consume",
+            listOf(Calls.argument(3, IRDataType.BYTE, CallLocation.FrameSlot(8)))
+        )
+        val directLines = generateAsm(
+            tempRoot.resolve("test-m68k-call-push-direct"),
+            listOf(
+                IRInstructions.loadMemory(Opcode.LOADM, IRDataType.BYTE, 3, IRMemory.direct("p8b_test.p8v_g")),
+                IRInstructions.call(directSite)
+            ),
+            regAllocation = mapOf(VirtualRegister.int(3) to "d2")
+        )
+        val directSub = directLines.subroutineLines().map { it.substringBefore(';').trim() }
+        directSub.any { it == "move.b  p8b_test.p8v_g,-(sp)" } shouldBe true
+        directSub.none { it == "move.b  p8b_test.p8v_g,d2" } shouldBe true
+        directSub.none { it == "move.b  d2,-(sp)" } shouldBe true
+
+        val indexedSite = callSite(
+            "test.consume",
+            listOf(Calls.argument(4, IRDataType.BYTE, CallLocation.FrameSlot(8)))
+        )
+        val indexedLines = generateAsm(
+            tempRoot.resolve("test-m68k-call-push-indexed"),
+            listOf(
+                IRInstructions.loadMemory(
+                    Opcode.LOADX, IRDataType.BYTE, 4,
+                    IRMemory.indexed("p8b_test.p8v_arr", 5, IRDataType.WORD)
+                ),
+                IRInstructions.call(indexedSite)
+            ),
+            regAllocation = mapOf(
+                VirtualRegister.int(4) to "d2",
+                VirtualRegister.int(5) to "d3"
+            )
+        )
+        val indexedSub = indexedLines.subroutineLines().map { it.substringBefore(';').trim() }
+        indexedSub.any { it == "lea  p8b_test.p8v_arr,a0" } shouldBe true
+        indexedSub.any { it == "move.b  (a0,d3.w),-(sp)" } shouldBe true
+        indexedSub.none { it == "move.b  (a0,d3.w),d2" } shouldBe true
+        indexedSub.none { it == "move.b  d2,-(sp)" } shouldBe true
+    }
+
+    test("all stack call arguments push directly from memory (A.10)") {
+        val site = callSite(
+            "test.consume",
+            listOf(
+                Calls.argument(3, IRDataType.BYTE, CallLocation.FrameSlot(8)),
+                Calls.argument(4, IRDataType.BYTE, CallLocation.FrameSlot(10)),
+                Calls.argument(5, IRDataType.BYTE, CallLocation.FrameSlot(12))
+            )
+        )
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-call-push-multi"),
+            listOf(
+                IRInstructions.loadMemory(Opcode.LOADM, IRDataType.BYTE, 3, IRMemory.direct("p8b_test.p8v_g")),
+                IRInstructions.loadMemory(Opcode.LOADM, IRDataType.BYTE, 4, IRMemory.direct("p8b_test.p8v_h")),
+                IRInstructions.loadMemory(
+                    Opcode.LOADX, IRDataType.BYTE, 5,
+                    IRMemory.indexed("p8b_test.p8v_arr", 7, IRDataType.WORD)
+                ),
+                IRInstructions.call(site)
+            ),
+            regAllocation = mapOf(
+                VirtualRegister.int(3) to "d2",
+                VirtualRegister.int(4) to "d3",
+                VirtualRegister.int(5) to "d4",
+                VirtualRegister.int(7) to "d5"
+            )
+        )
+        val sub = lines.subroutineLines().map { it.substringBefore(';').trim() }
+        sub.any { it == "move.b  p8b_test.p8v_g,-(sp)" } shouldBe true
+        sub.any { it == "move.b  p8b_test.p8v_h,-(sp)" } shouldBe true
+        sub.any { it == "move.b  (a0,d5.w),-(sp)" } shouldBe true
+        sub.none { it == "move.b  p8b_test.p8v_g,d2" } shouldBe true
+        sub.none { it == "move.b  p8b_test.p8v_h,d3" } shouldBe true
+        sub.none { it == "move.b  (a0,d5.w),d4" } shouldBe true
+        sub.none { it == "move.b  d2,-(sp)" || it == "move.b  d3,-(sp)" || it == "move.b  d4,-(sp)" } shouldBe true
+    }
+
+    test("constant stack call arguments are pushed as immediates") {
+        val site = callSite(
+            "test.consume",
+            listOf(
+                Calls.argument(3, IRDataType.WORD, CallLocation.FrameSlot(8)),
+                Calls.argument(4, IRDataType.BYTE, CallLocation.FrameSlot(10)),
+                Calls.argument(5, IRDataType.LONG, CallLocation.FrameSlot(12)),
+                Calls.argument(6, IRDataType.POINTER, CallLocation.FrameSlot(16))
+            )
+        )
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-call-push-constants"),
+            listOf(
+                IRInstructions.load(IRDataType.WORD, 3, 320),
+                IRInstructions.load(IRDataType.BYTE, 4, 4),
+                IRInstructions.load(IRDataType.LONG, 5, 70000),
+                IRInstructions.loadAddress(IRDataType.POINTER, 6, "p8b_test.p8v_arr"),
+                IRInstructions.call(site)
+            ),
+            regAllocation = mapOf(
+                VirtualRegister.int(3) to "d2",
+                VirtualRegister.int(4) to "d3",
+                VirtualRegister.int(5) to "d4",
+                VirtualRegister.int(6) to "d5"
+            )
+        )
+        val sub = lines.subroutineLines().map { it.substringBefore(';').trim() }
+        sub.any { it == "move.w  #320,-(sp)" } shouldBe true
+        sub.any { it == "move.b  #4,-(sp)" } shouldBe true
+        sub.any { it == "move.l  #70000,-(sp)" } shouldBe true
+        sub.any { it == "pea  p8b_test.p8v_arr" } shouldBe true
+        sub.none { it.endsWith(",d2") || it.endsWith(",d3") || it.endsWith(",d4") || it.endsWith(",d5") } shouldBe true
+        sub.none { it.contains("d2,-(sp)") || it.contains("d3,-(sp)") || it.contains("d4,-(sp)") || it.contains("d5,-(sp)") } shouldBe true
+    }
+
+    test("small constant stack call arguments keep the moveq form") {
+        val site = callSite(
+            "test.consume",
+            listOf(
+                Calls.argument(3, IRDataType.WORD, CallLocation.FrameSlot(8)),
+                Calls.argument(4, IRDataType.LONG, CallLocation.FrameSlot(12))
+            )
+        )
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-call-push-small-constants"),
+            listOf(
+                IRInstructions.load(IRDataType.WORD, 3, 5),
+                IRInstructions.load(IRDataType.LONG, 4, 7),
+                IRInstructions.call(site)
+            ),
+            regAllocation = mapOf(
+                VirtualRegister.int(3) to "d2",
+                VirtualRegister.int(4) to "d3"
+            )
+        )
+        val sub = lines.subroutineLines().map { it.substringBefore(';').trim() }
+        sub.any { it == "move.w  d2,-(sp)" } shouldBe true
+        sub.any { it == "move.l  d3,-(sp)" } shouldBe true
+        sub.none { it == "move.w  #5,-(sp)" || it == "move.l  #7,-(sp)" } shouldBe true
+    }
+
+    test("constant stack call argument keeps its load when the register is used elsewhere") {
+        val site = callSite(
+            "test.consume",
+            listOf(Calls.argument(3, IRDataType.WORD, CallLocation.FrameSlot(8)))
+        )
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-call-push-constant-used"),
+            listOf(
+                IRInstructions.load(IRDataType.WORD, 3, 320),
+                IRInstructions.storeMemory(Opcode.STOREM, IRDataType.WORD, 3, IRMemory.direct("p8b_test.p8v_g")),
+                IRInstructions.call(site)
+            ),
+            regAllocation = mapOf(VirtualRegister.int(3) to "d2")
+        )
+        val sub = lines.subroutineLines().map { it.substringBefore(';').trim() }
+        sub.any { it == "move.w  #320,d2" } shouldBe true
+        sub.any { it == "move.w  d2,-(sp)" } shouldBe true
+        sub.none { it == "move.w  #320,-(sp)" } shouldBe true
+    }
+
+    test("stack call argument is not pushed directly when memory changes after the load (A.10)") {
+        val site = callSite(
+            "test.consume",
+            listOf(Calls.argument(3, IRDataType.BYTE, CallLocation.FrameSlot(8)))
+        )
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-call-push-intervening-store"),
+            listOf(
+                IRInstructions.loadMemory(Opcode.LOADM, IRDataType.BYTE, 3, IRMemory.direct("p8b_test.p8v_g")),
+                IRInstructions.storeImmediate(IRDataType.BYTE, 7, IRMemory.direct("p8b_test.p8v_g")),
+                IRInstructions.call(site)
+            ),
+            regAllocation = mapOf(VirtualRegister.int(3) to "d2")
+        )
+        val sub = lines.subroutineLines().map { it.substringBefore(';').trim() }
+        sub.any { it == "move.b  p8b_test.p8v_g,d2" } shouldBe true
+        sub.any { it == "move.b  d2,-(sp)" } shouldBe true
+        sub.none { it == "move.b  p8b_test.p8v_g,-(sp)" } shouldBe true
+    }
+
+    test("stack call argument is not pushed directly when the index register is reused before the call (A.10)") {
+        val site = callSite(
+            "test.consume",
+            listOf(Calls.argument(3, IRDataType.BYTE, CallLocation.FrameSlot(8)))
+        )
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-call-push-index-reuse"),
+            listOf(
+                IRInstructions.loadMemory(
+                    Opcode.LOADX, IRDataType.BYTE, 3,
+                    IRMemory.indexed("p8b_test.p8v_arr", 7, IRDataType.WORD)
+                ),
+                IRInstructions.load(IRDataType.WORD, 8, 42),
+                IRInstructions.call(site)
+            ),
+            regAllocation = mapOf(
+                VirtualRegister.int(3) to "d2",
+                VirtualRegister.int(7) to "d5",
+                VirtualRegister.int(8) to "d5"
+            )
+        )
+        val sub = lines.subroutineLines().map { it.substringBefore(';').trim() }
+        // the direct push would read d5 after the intervening load overwrote it with v8's value,
+        // so the load stays and the argument is pushed from the register instead
+        sub.any { it == "move.b  (a0,d5.w),d2" } shouldBe true
+        sub.any { it == "move.b  d2,-(sp)" } shouldBe true
+        sub.none { it == "move.b  (a0,d5.w),-(sp)" } shouldBe true
+    }
+
+    test("earlier stack argument falls back to a register push when a later load reuses its index register (A.10)") {
+        val site = callSite(
+            "test.consume",
+            listOf(
+                Calls.argument(3, IRDataType.BYTE, CallLocation.FrameSlot(8)),
+                Calls.argument(4, IRDataType.BYTE, CallLocation.FrameSlot(10))
+            )
+        )
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-call-push-index-reuse-two-args"),
+            listOf(
+                IRInstructions.loadMemory(Opcode.LOADM, IRDataType.WORD, 7, IRMemory.direct("p8b_test.p8v_i")),
+                IRInstructions.loadMemory(
+                    Opcode.LOADX, IRDataType.BYTE, 3,
+                    IRMemory.indexed("p8b_test.p8v_arr", 7, IRDataType.WORD)
+                ),
+                IRInstructions.loadMemory(Opcode.LOADM, IRDataType.WORD, 8, IRMemory.direct("p8b_test.p8v_j")),
+                IRInstructions.loadMemory(
+                    Opcode.LOADX, IRDataType.BYTE, 4,
+                    IRMemory.indexed("p8b_test.p8v_arr2", 8, IRDataType.WORD)
+                ),
+                IRInstructions.call(site)
+            ),
+            regAllocation = mapOf(
+                VirtualRegister.int(3) to "d2",
+                VirtualRegister.int(4) to "d4",
+                VirtualRegister.int(7) to "d3",
+                VirtualRegister.int(8) to "d3"
+            )
+        )
+        val sub = lines.subroutineLines().map { it.substringBefore(';').trim() }
+        // both index vregs share d3; the j load rewrites it before any push is emitted, so
+        // argument 1 keeps its load and pushes from d2, while argument 2 (whose index j is
+        // still in d3 at the call) pushes directly from memory
+        sub.any { it == "move.w  p8b_test.p8v_j,d3" } shouldBe true
+        sub.any { it == "move.b  (a0,d3.w),d2" } shouldBe true
+        sub.any { it == "move.b  d2,-(sp)" } shouldBe true
+        sub.any { it == "move.b  (a0,d3.w),-(sp)" } shouldBe true
+        sub.none { it == "move.b  (a0,d3.w),d4" } shouldBe true
+    }
+
+    test("a6 is allocatable on qemu68k (A.11)") {
+        val lines = generateAsm(
+            tempRoot.resolve("test-m68k-a6-allocatable"),
+            listOf(
+                IRInstructions.storeMemory(Opcode.STOREI, IRDataType.BYTE, 1, IRMemory.indirect(6))
+            ),
+            Qemu68kTarget(),
+            regAllocation = mapOf(
+                VirtualRegister.int(1) to "d2",
+                VirtualRegister.int(6) to "a6"
+            )
+        )
+        val sub = lines.subroutineLines()
+        sub.any { it == "move.b  d2,(a6)" } shouldBe true
+    }
+
+    // === optimizer regression audit: self-move / liveness / flag soundness ===
+
+    test("M5 keeps a lea when a postincrement copy advanced a0 in between") {
+        // (a0)+ advances a0 even though the register sits inside parentheses, so the
+        // tracked base is stale and the second lea of the same base must stay
+        val lines = mutableListOf(
+            "    lea  arr,a0",
+            "    movea.l  #dst,a1",
+            "    move.l  (a0)+,(a1)+",
+            "    move.l  (a0)+,(a1)+",
+            "    lea  arr,a0",
+            "    clr.w  (a0,d0.w)"
+        )
+        optimizeAssembly(lines)
+        lines.count { it.trimStart().startsWith("lea  arr,a0") } shouldBe 2
+    }
+
+    test("does not fold a staged add whose staged register is an untouched return value") {
+        // d0 is never rewritten after the staged value: on the fall-through path it carries
+        // the subroutine's return value, so dropping the load would corrupt it
+        val lines = mutableListOf(
+            "    move.l  d2,d0",
+            "    add.l  d0,a1",
+            "    bne  skip",
+            "    rts",
+            "skip:",
+            "    moveq  #0,d0",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  d2,d0" } shouldBe true
+        lines.any { it.trim() == "add.l  d0,a1" } shouldBe true
+    }
+
+    test("still folds a staged add when the staged register is rewritten before rts") {
+        val lines = mutableListOf(
+            "    move.l  d2,d0",
+            "    add.l  d0,a1",
+            "    moveq  #0,d0",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "add.l  d2,a1" } shouldBe true
+        lines.none { it.trim() == "move.l  d2,d0" } shouldBe true
+    }
+
+    test("does not use pea when the staged register is never rewritten before rts") {
+        // the staged constant may be what the caller reads back as the return value
+        val lines = mutableListOf(
+            "    move.l  #p8v_vals,d2",
+            "    moveq  #16,d3",
+            "    move.l  d2,-(sp)",
+            "    bsr  f",
+            "    lea  4(sp),sp",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  #p8v_vals,d2" } shouldBe true
+        lines.none { it.trim() == "pea p8v_vals" } shouldBe true
+    }
+
+    test("does not collapse a staged add when a read-modify-write reuses a staged register") {
+        // not.l reads the staged value; the collapse would leave d1/d0 un-staged
+        val lines = mutableListOf(
+            "    move.l  a0,d1",
+            "    move.l  d1,d0",
+            "    add.l  d0,a2",
+            "    not.l  d1",
+            "    not.l  d0",
+            "    move.l  d1,d5",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  a0,d1" } shouldBe true
+        lines.any { it.trim() == "not.l  d1" } shouldBe true
+        lines.any { it.trim() == "not.l  d0" } shouldBe true
+    }
+
+    test("does not collapse a staged add when a partial write keeps the upper word live") {
+        // move.w only rewrites the low word; the staged long's upper word stays observable
+        val lines = mutableListOf(
+            "    move.l  a0,d1",
+            "    move.l  d1,d0",
+            "    add.l  d0,a2",
+            "    move.w  #$1234,d1",
+            "    move.w  #$4321,d0",
+            "    move.l  d1,d5",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  a0,d1" } shouldBe true
+    }
+
+    test("does not use pea when an Scc reads the staged move's flags") {
+        // the dropped move sets N/Z for the sne; pea sets no flags
+        val lines = mutableListOf(
+            "    move.l  #p8v_vals,d2",
+            "    sne  d5",
+            "    move.l  #7,d6",
+            "    move.l  d2,-(sp)",
+            "    bsr  f",
+            "    lea  4(sp),sp",
+            "    moveq  #0,d2",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  #p8v_vals,d2" } shouldBe true
+        lines.none { it.trim() == "pea p8v_vals" } shouldBe true
+    }
+
+    test("does not use pea when a status-register read observes the staged move's flags") {
+        val lines = mutableListOf(
+            "    move.l  #p8v_vals,d2",
+            "    move.w  sr,d5",
+            "    move.l  #7,d6",
+            "    move.l  d2,-(sp)",
+            "    bsr  f",
+            "    lea  4(sp),sp",
+            "    moveq  #0,d2",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  #p8v_vals,d2" } shouldBe true
+        lines.none { it.trim() == "pea p8v_vals" } shouldBe true
+    }
+
+    test("does not fold move plus address arithmetic into lea when an Scc reads the flags") {
+        val lines = mutableListOf(
+            "    move.l  #p8v_base,a1",
+            "    add.l  #2,a1",
+            "    sne  d5",
+            "    move.l  d0,d6",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "move.l  #p8v_base,a1" } shouldBe true
+        lines.none { it.trimStart().startsWith("lea") } shouldBe true
+    }
+
+    test("does not fold a moveq-staged immediate when a clr.w kill leaves the upper word live") {
+        // the dropped moveq wrote all four bytes; clr.w only kills the word, so a later
+        // longword read would observe different upper bytes after the fold
+        val lines = mutableListOf(
+            "    moveq  #5,d5",
+            "    add.w  d5,d6",
+            "    clr.w  d5",
+            "    move.l  d5,d7",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "moveq  #5,d5" } shouldBe true
+        lines.none { it.contains("addi.w") } shouldBe true
+    }
+
+    test("folds a word-staged immediate when clr.w kills exactly the written word") {
+        val lines = mutableListOf(
+            "    move.w  #5,d5",
+            "    add.w  d5,d6",
+            "    clr.w  d5",
+            "    move.l  d5,d7",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.trim() == "addi.w  #5,d6" } shouldBe true
+        lines.none { it.trim() == "move.w  #5,d5" } shouldBe true
+    }
+
+    test("does not rewrite move.w to moveq when a taken path reads the register as long") {
+        // on the branch's taken path d3 may be read as a longword before any full
+        // rewrite; move.w leaves the upper word unchanged while moveq sign-extends
+        val lines = mutableListOf(
+            "    move.w  #5,d3",
+            "    bne  elsewhere",
+            "    moveq  #0,d4",
+            "    rts",
+            "elsewhere:",
+            "    move.l  d3,d4",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.w  #5,d3") } shouldBe true
+        lines.none { it.contains("moveq  #5,d3") } shouldBe true
+    }
+
+    test("does not rewrite move.w to moveq when a label fall-through reads the register as long") {
+        // the fall-through path carries the moved value into the labelled instruction,
+        // where a longword read observes the upper-word difference
+        val lines = mutableListOf(
+            "    move.w  #5,d3",
+            "somewhere:",
+            "    move.l  d3,d4",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.w  #5,d3") } shouldBe true
+        lines.none { it.contains("moveq  #5,d3") } shouldBe true
+    }
+
+    test("does not rewrite move.w to moveq when an exchange exposes the upper word") {
+        // exg reads the full longword without a .l suffix; the swapped-out d4 would
+        // observe the upper-word difference
+        val lines = mutableListOf(
+            "    move.w  #5,d3",
+            "    exg  d3,d4",
+            "    moveq  #0,d3",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.w  #5,d3") } shouldBe true
+        lines.none { it.contains("moveq  #5,d3") } shouldBe true
+    }
+
+    test("rewrites move.w to moveq when the register is a word argument setup before a call") {
+        // d1 is a caller-saved integer argument register: the callee reads the argument
+        // at its declared width (the setup move's width), and after the call nothing can
+        // read the pre-call upper word
+        val lines = mutableListOf(
+            "    move.w  #65535,d1",
+            "    bsr  f",
+            "    moveq  #0,d1",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("moveq  #-1,d1") } shouldBe true
+        lines.none { it.contains("move.w  #65535,d1") } shouldBe true
+    }
+
+    test("does not rewrite move.w to moveq for a callee-saved register before a call") {
+        // d2 survives the call (callee-saved), so the caller may read its upper word after
+        // the call, and an @D2 asmsub contract could read it as a long
+        val lines = mutableListOf(
+            "    move.w  #65535,d2",
+            "    bsr  f",
+            "    move.l  d2,d3",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.w  #65535,d2") } shouldBe true
+        lines.none { it.contains("moveq  #-1,d2") } shouldBe true
+    }
+
+    test("does not rewrite move.w to moveq when an FPU move reads the register as single") {
+        // fmove.s reads all 32 bits of the source register without a .l suffix
+        val lines = mutableListOf(
+            "    move.w  #5,d3",
+            "    fmove.s  d3,fp0",
+            "    moveq  #0,d3",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("move.w  #5,d3") } shouldBe true
+        lines.none { it.contains("moveq  #5,d3") } shouldBe true
+    }
+
+    test("rewrites move.w to moveq past a word-sized access of the register") {
+        val lines = mutableListOf(
+            "    move.w  #5,d3",
+            "    add.w  #2,d3",
+            "    moveq  #0,d3",
+            "    rts"
+        )
+        optimizeAssembly(lines)
+        lines.any { it.contains("moveq  #5,d3") } shouldBe true
+        lines.none { it.contains("move.w  #5,d3") } shouldBe true
     }
 })

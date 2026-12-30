@@ -33,6 +33,9 @@ class IRCodeGen(
     // on 32-bit targets, LOADX/STOREX/STOREZX use a word index register (0-32767) instead of a byte (0-255)
     internal val wordArrayIndex: Boolean = options.compTarget.indexRegType == IRDataType.WORD
 
+    // 32-bit targets can use a pointer+scaled-index memory reference directly; 6502 computes the address first
+    internal val supportsIndirectIndexedMemory: Boolean = !options.compTarget.cpu.is6502
+
     /**
      * The IR data type to use for a memory address on the current target.
      * On 32-bit-pointer targets (VM) this is LONG (32-bit signed); on 16-bit-pointer
@@ -119,9 +122,11 @@ class IRCodeGen(
     fun registerTypes(): Map<RegisterNum, IRDataType> = registers.getTypes()
 
     private fun changeGlobalVarInits(symbolTable: SymbolTable) {
-        // In romable mode, don't pull initializers into the symbol table;
-        // they stay as assignments in the AST and become global init code naturally.
-        if(options.romable)
+        // Rom content cannot be written, and on 6502 the documented model (variables.rst,
+        // technical.rst) is that a numeric initializer is re-applied at every program start, so a
+        // .prg run again without a reload resets it - like the classic backend. Keep both as code.
+        // TODO m68k and the VM still fold initializers into load-time data; make them match.
+        if(options.romable || options.compTarget.cpu.is6502)
             return
 
         // Normally, block level (global) variables that have a numeric initialization value
@@ -151,18 +156,18 @@ class IRCodeGen(
             }
         }
 
-        for((block, assign) in initsToRemove) {
+        for([block, assign] in initsToRemove) {
             block.removeChild(assign)
         }
     }
 
     private fun generateRomableInits(irProg: IRProgram) {
-        // For romable mode, declaration-initialized variables marked inBss need
+        // For romable mode, declaration-initialized numeric variables need
         // runtime init code in the globalInits chunk, and their initializationValue
         // must be cleared so they appear in the NOINIT (BSS) section of the IR file.
         val replacements = mutableListOf<IRStStaticVariable>()
         for(variable in irProg.st.allVariables()) {
-            if(variable.inBss && variable.initializationValue != null) {
+            if(variable.initializationValue != null) {
                 when(val initValue = variable.initializationValue) {
                     is IRVariableInitializer.Numeric -> {
                         val dt = irType(variable.dt)
@@ -173,7 +178,7 @@ class IRCodeGen(
                         replacements += IRStStaticVariable(
                             variable.name, variable.dt, null, variable.length,
                             variable.zpwish, variable.align, variable.dirty,
-                            variable.inBss, variable.readonly, variable.shared
+                            inBss = true, readonly = false, shared = variable.shared
                         )
                     }
                     is IRVariableInitializer.Str, is IRVariableInitializer.Array -> {
@@ -278,9 +283,9 @@ class IRCodeGen(
                 variable.zpwish,
                 variable.align,
                 variable.dirty,
-                variable.inBss,
-                variable.readonly,
-                variable.shared
+                inBss = true,
+                readonly = false,
+                shared = variable.shared
             )
             irProg.st.add(clearedVar)
 
@@ -403,13 +408,14 @@ class IRCodeGen(
         val replacements = mutableListOf<Triple<IRCodeChunkBase, Int, UInt>>()
         irProg.foreachCodeChunk { chunk ->
             chunk.instructions.withIndex().forEach {
-                (idx, instr) ->
+                    [idx, instr] ->
                     val symbolExpr = instr.memory?.symbolName ?: (instr.immediate as? ImmediateOperand.SymbolAddress)?.symbol
                     if(symbolExpr!=null) {
                         val index = when(val mem = instr.memory) {
                             is MemoryReference.Direct -> mem.displacement
                             is MemoryReference.Indexed -> mem.displacement
                             is MemoryReference.Indirect -> 0
+                            is MemoryReference.IndirectIndexed -> 0
                             null -> (instr.immediate as ImmediateOperand.SymbolAddress).offset
                         }
                         val target = symbolTable.flat[symbolExpr]
@@ -430,6 +436,7 @@ class IRCodeGen(
                         is MemoryReference.Direct -> MemoryReference.Direct(AddressBase.Absolute(address.toAddress()))
                         is MemoryReference.Indexed -> MemoryReference.Indexed(AddressBase.Absolute(address.toAddress()), mem.index, mem.scale)
                         is MemoryReference.Indirect -> mem
+                        is MemoryReference.IndirectIndexed -> mem
                     }
                 }
             } else {
@@ -706,7 +713,7 @@ class IRCodeGen(
         if(choices.isNotEmpty())
             addInstr(result, IRInstructions.jump(codeLabel(endLabel)), null)
 
-        choices.forEach { (label, choice) ->
+        choices.forEach { [label, choice] ->
             result += labelFirstChunk(translateNode(choice.statements), label)
             if(!choice.isOnlyGotoOrReturn())
                 addInstr(result, IRInstructions.jump(codeLabel(endLabel)), null)
@@ -764,7 +771,7 @@ class IRCodeGen(
                         if(!options.compTarget.cpu.statusBitsOnMultiByteOps)
                             loopChunk += IRInstructions.compareImmediate(elementDt, tmpReg, 0)
                         loopChunk += IRInstructions.branch(Opcode.BSTEQ, codeLabel(endLabel))
-                        val (storeReg, storeDt) = emitWidening(loopChunk, tmpReg, elementDt)
+                        val [storeReg, storeDt] = emitWidening(loopChunk, tmpReg, elementDt)
                         loopChunk += IRInstructions.storeMemory(Opcode.STOREM, storeDt, storeReg, IRMemory.direct(loopvarSymbol))
                         result += loopChunk
                         result += translateNode(forLoop.statements)
@@ -785,7 +792,7 @@ class IRCodeGen(
                         loopChunk += IRInstructions.loadMemory(Opcode.LOADX, IRDataType.BYTE, tmpRegMsb, IRMemory.indexed(iterable.name+"_msb", indexReg, options.compTarget.indexRegType))
                         loopChunk += IRInstructions.loadMemory(Opcode.LOADX, IRDataType.BYTE, tmpRegLsb, IRMemory.indexed(iterable.name+"_lsb", indexReg, options.compTarget.indexRegType))
                         loopChunk += IRInstructions.concat(IRDataType.BYTE, concatReg, tmpRegMsb, tmpRegLsb)
-                        val (storeReg, storeDt) = emitWidening(loopChunk, concatReg, IRDataType.WORD)
+                        val [storeReg, storeDt] = emitWidening(loopChunk, concatReg, IRDataType.WORD)
                         loopChunk += IRInstructions.storeMemory(Opcode.STOREM, storeDt, storeReg, IRMemory.direct(loopvarSymbol))
                         result += loopChunk
                         result += translateNode(forLoop.statements)
@@ -803,7 +810,7 @@ class IRCodeGen(
                         addInstr(result, IRInstructions.load(indexRegType, indexReg, 0), null)
                         val loopChunk = IRCodeChunk(loopLabel, null)
                         loopChunk += IRInstructions.loadMemory(Opcode.LOADX, arrElementIR, tmpReg, IRMemory.indexed(iterable.name, indexReg, options.compTarget.indexRegType, scale=elementSize))
-                        val (storeReg, storeDt) = emitWidening(loopChunk, tmpReg, arrElementIR)
+                        val [storeReg, storeDt] = emitWidening(loopChunk, tmpReg, arrElementIR)
                         loopChunk += IRInstructions.storeMemory(Opcode.STOREM, storeDt, storeReg, IRMemory.direct(loopvarSymbol))
                         result += loopChunk
                         result += translateNode(forLoop.statements)
@@ -1277,6 +1284,10 @@ class IRCodeGen(
         return code to offsetReg
     }
 
+    /** Whether [index] can be the unsigned word index of an indexed indirect memory reference; [pointerIndexOffset] handles the others. */
+    internal fun indexFitsWordRegister(index: PtExpression) =
+        options.compTarget.POINTER_MEM_SIZE <= 2u || !(index.type.isLong || index.type.isQuad || index.type.isSigned)
+
     /** The byte offset of element [index] behind a pointer: when pointers are wider than 16 bits, a long index keeps all its bits and a signed one its sign. */
     internal fun pointerIndexOffset(index: PtExpression, eltSize: Int): Pair<IRCodeChunks, Int> {
         if(options.compTarget.POINTER_MEM_SIZE <= 2u || !(index.type.isLong || index.type.isQuad || index.type.isSigned)) {
@@ -1621,9 +1632,9 @@ class IRCodeGen(
     private fun translateIntegerComparison(condition: PtBinaryExpression, onTrueLabel: String?, onTrueAddress: MemoryAddress?, onFalseLabel: String?, onFalseAddress: MemoryAddress?, result: MutableList<IRCodeChunkBase>) {
         val useBIT = expressionEval.checkIfConditionCanUseBIT(condition)
         if (useBIT != null) {
-            val (testBitSet, expr, bitmask) = useBIT
+            val (testBitSet, expression, bitmask) = useBIT
             val bitPos = Integer.numberOfTrailingZeros(bitmask)
-            val leftTr = expressionEval.translateExpression(expr)
+            val leftTr = expressionEval.translateExpression(expression)
             addToResult(result, leftTr, leftTr.resultReg, -1)
             addInstr(result, bitTest(leftTr.dt, leftTr.resultReg, bitPos), null)
             if ((onTrueLabel != null || onTrueAddress != null) && (onFalseLabel == null && onFalseAddress == null)) {
@@ -1650,15 +1661,15 @@ class IRCodeGen(
                     && options.compTarget.cpu.canSkipExplicitCmpi(lastInstr)
 
             if ((onTrueLabel != null || onTrueAddress != null) && (onFalseLabel == null && onFalseAddress == null)) {
-                var (opcode, useCmpi) = getIntegerComparisonBranch(condition.operator, false, signed)
+                var [opcode, useCmpi] = getIntegerComparisonBranch(condition.operator, false, signed)
                 if (canSkipCmpi && (opcode == Opcode.BSTEQ || opcode == Opcode.BSTNE)) useCmpi = false
                 emitIntegerComparisonBranch(result, opcode, useCmpi, branchDt, leftTr.resultReg, number, onTrueLabel, onTrueAddress)
             } else if ((onFalseLabel != null || onFalseAddress != null) && (onTrueLabel == null && onTrueAddress == null)) {
-                var (opcode, useCmpi) = getIntegerComparisonBranch(condition.operator, true, signed)
+                var [opcode, useCmpi] = getIntegerComparisonBranch(condition.operator, true, signed)
                 if (canSkipCmpi && (opcode == Opcode.BSTEQ || opcode == Opcode.BSTNE)) useCmpi = false
                 emitIntegerComparisonBranch(result, opcode, useCmpi, branchDt, leftTr.resultReg, number, onFalseLabel, onFalseAddress)
             } else if ((onTrueLabel != null || onTrueAddress != null) && (onFalseLabel != null || onFalseAddress != null)) {
-                var (opcode, useCmpi) = getIntegerComparisonBranch(condition.operator, false, signed)
+                var [opcode, useCmpi] = getIntegerComparisonBranch(condition.operator, false, signed)
                 if (canSkipCmpi && (opcode == Opcode.BSTEQ || opcode == Opcode.BSTNE)) useCmpi = false
                 emitIntegerComparisonBranch(result, opcode, useCmpi, branchDt, leftTr.resultReg, number, onTrueLabel, onTrueAddress)
                 addInstr(result, IRInstructions.jump(branchTarget(onFalseLabel, onFalseAddress)), null)
@@ -1689,13 +1700,13 @@ class IRCodeGen(
         addInstr(result, IRInstructions.floatCompare(compResultReg, leftTr.resultFpReg, rightTr.resultFpReg), null)
 
         if ((onTrueLabel != null || onTrueAddress != null) && (onFalseLabel == null && onFalseAddress == null)) {
-            val (opcode, useCmpi) = getFloatComparisonBranch(condition.operator, false)
+            val [opcode, useCmpi] = getFloatComparisonBranch(condition.operator, false)
             emitIntegerComparisonBranch(result, opcode, useCmpi, IRDataType.BYTE, compResultReg, 0, onTrueLabel, onTrueAddress)
         } else if ((onFalseLabel != null || onFalseAddress != null) && (onTrueLabel == null && onTrueAddress == null)) {
-            val (opcode, useCmpi) = getFloatComparisonBranch(condition.operator, true)
+            val [opcode, useCmpi] = getFloatComparisonBranch(condition.operator, true)
             emitIntegerComparisonBranch(result, opcode, useCmpi, IRDataType.BYTE, compResultReg, 0, onFalseLabel, onFalseAddress)
         } else if ((onTrueLabel != null || onTrueAddress != null) && (onFalseLabel != null || onFalseAddress != null)) {
-            val (opcode, useCmpi) = getFloatComparisonBranch(condition.operator, false)
+            val [opcode, useCmpi] = getFloatComparisonBranch(condition.operator, false)
             emitIntegerComparisonBranch(result, opcode, useCmpi, IRDataType.BYTE, compResultReg, 0, onTrueLabel, onTrueAddress)
             addInstr(result, IRInstructions.jump(branchTarget(onFalseLabel, onFalseAddress)), null)
         }
@@ -1800,18 +1811,23 @@ class IRCodeGen(
 
 
     private fun translate(repeat: PtRepeatLoop): IRCodeChunks {
-        val constRepeats = repeat.count.asConstInteger()
+        val constRepeats = repeat.count.asConstValue()?.toLong()
         if(constRepeats!=null) {
             when(constRepeats) {
-                0 -> return emptyList()
-                1 -> return translateNode(repeat.statements)
-            }
-            if(constRepeats in 2..65536) {
-                val repeatLabel = createLabelName()
-                val bodyChunks = translateNode(repeat.statements).toMutableList()
-                // Preserve counted trip as IR loop; backend will emit optimal dbra/dey loop
-                val loop = IRLoopChunk(repeatLabel, constRepeats, bodyChunks, null)
-                return listOf(loop)
+                0L -> return emptyList()
+                1L -> return translateNode(repeat.statements)
+                in 2L..65536L -> {
+                    val repeatLabel = createLabelName()
+                    val bodyChunks = translateNode(repeat.statements).toMutableList()
+                    // Preserve counted trip as IR loop; backend will emit optimal dbra/dey loop
+                    val loop = IRLoopChunk(repeatLabel, constRepeats.toInt(), bodyChunks, null)
+                    return listOf(loop)
+                }
+                else -> {
+                    if(constRepeats < 0L)
+                        return emptyList()      // AstChecker reports negative repeat counts
+                    // > 65536: fall through to the dynamic counter loop below
+                }
             }
         }
 
@@ -2192,7 +2208,7 @@ class IRCodeGen(
 
     internal fun makeSyscall(syscall: IMSyscall, params: List<Pair<IRDataType, Int>>, returns: Pair<IRDataType, Int>?, label: String?=null): IRCodeChunk {
         return IRCodeChunk(label, null).also {
-            val args = params.map { (dt, reg)-> Calls.argument(reg, dt) }
+            val args = params.map { [dt, reg] -> Calls.argument(reg, dt) }
             // for now, syscalls have 0 or 1 return value
             val results = if(returns==null) emptyList() else listOf(Calls.result(returns.second, returns.first))
             it += IRInstructions.syscall(syscall.number, args, results)
@@ -2202,7 +2218,7 @@ class IRCodeGen(
     internal fun setCpuRegister(registerOrFlag: RegisterOrStatusflag, paramDt: IRDataType, resultReg: Int, resultFpReg: Int): IRCodeChunk {
         val chunk = IRCodeChunk(null, null)
         val reg = registerOrFlag.registerOrPair
-        val (slot, _) = if (reg != null && reg !in setOf(RegisterOrPair.FAC1, RegisterOrPair.FAC2))
+        val [slot, _] = if (reg != null && reg !in setOf(RegisterOrPair.FAC1, RegisterOrPair.FAC2))
             expressionEval.registerOrStatusflagToSlotAndFlag(RegisterOrStatusflag(reg, null))
         else null to null
         val m68kSlot = slot?.takeIf { it.value >= 10 }
@@ -2242,7 +2258,7 @@ class IRCodeGen(
         val chunk = IRCodeChunk(null, null)
         val irType = irType(fromType)
         val reg2 = registerOrFlag.registerOrPair
-        val (slot2, _) = if (reg2 != null && reg2 !in setOf(RegisterOrPair.FAC1, RegisterOrPair.FAC2))
+        val [slot2, _] = if (reg2 != null && reg2 !in setOf(RegisterOrPair.FAC1, RegisterOrPair.FAC2))
             expressionEval.registerOrStatusflagToSlotAndFlag(RegisterOrStatusflag(reg2, null))
         else null to null
         val m68kSlot2 = slot2?.takeIf { it.value >= 10 }
@@ -2281,7 +2297,7 @@ class IRCodeGen(
         // calculates the pointer address and returns the register it's in + remaining offset into the struct  (so that LOADI/STOREFIELD instructions can be used)
         val pointerTr = expressionEval.translateExpression(deref.startpointer)
         result += pointerTr.chunks
-        val (instructions, offset) = expressionEval.traverseRestOfDerefChainToCalculateFinalAddress(deref, pointerTr.resultReg)
+        val [instructions, offset] = expressionEval.traverseRestOfDerefChainToCalculateFinalAddress(deref, pointerTr.resultReg)
         result += instructions
         return pointerTr.resultReg to offset
     }

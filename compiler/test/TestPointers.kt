@@ -200,7 +200,7 @@ main {
 
         bool bb = n1.bb
         float f = n1.f
-        uword next = n1.next
+        pointer next = n1.next
         word w = n1.w
 
         bb = n2.bb
@@ -839,7 +839,7 @@ thing {
     }
 }"""
 
-        var result = compileText(VMTarget(), true, src, outputDir)!!
+        val result = compileText(VMTarget(), true, src, outputDir)!!
         withClue("all variables should have been optimized away") {
             val start = result.codegenAst!!.entrypoint()!!
             start.children.size shouldBe 2
@@ -895,6 +895,72 @@ main {
         val err = errors.errors
         err.size shouldBe 1
         err[0] shouldContain("15:16: incompatible value type, can only assign uword")
+    }
+
+    test("pointer-like values cannot be implicitly truncated to uword on 32-bit targets") {
+        val src = """
+            main {
+                sub start() {
+                    ubyte @shared value = 42
+                    ^^ubyte @shared ptr = &&value
+                    uword @shared pointerAddress
+                    pointerAddress = ptr
+                    str @shared text = "hello"
+                    uword @shared stringAddress = text
+                    uword @shared explicitlyNarrowed
+                    explicitlyNarrowed = ptr as uword
+                }
+            }"""
+
+        val errors = ErrorReporterForTests()
+        compileText(Qemu68kTarget(), false, src, outputDir, writeAssembly = false, errors = errors) shouldBe null
+        errors.errors.size shouldBe 2
+        errors.errors.all { it.contains("use an explicit typecast") } shouldBe true
+
+        compileText(C64Target(), false, src, outputDir, writeAssembly = false) shouldNotBe null
+    }
+
+    test("pointer-uword comparisons require explicit typecast on 32-bit targets") {
+        val src = """
+            main {
+                sub start() {
+                    ubyte @shared value = 42
+                    ^^ubyte @shared ptr = &&value
+                    uword @shared ptrAddr
+                    long @shared ptrLong
+                    bool @shared b
+                    b = ptr == ptrAddr
+                    b = ptrAddr == ptr
+                    b = ptr != ptrAddr
+                    b = ptr < ptrAddr
+                    b = ptr == ptrLong
+                    b = ptr == (ptrAddr as long)
+                    b = (ptr as uword) == ptrAddr
+                    b = ptr == 2000
+                }
+            }"""
+
+        for(target in listOf(Qemu68kTarget(), VMTarget())) {
+            val errors = ErrorReporterForTests()
+            compileText(target, false, src, outputDir, writeAssembly = false, errors = errors) shouldBe null
+            errors.errors.size shouldBe 4
+            errors.errors.all { it.contains("cannot compare") && it.contains("use an explicit typecast") } shouldBe true
+        }
+
+        val src16 = """
+            main {
+                sub start() {
+                    ubyte @shared value = 42
+                    ^^ubyte @shared ptr = &&value
+                    uword @shared ptrAddr
+                    bool @shared b
+                    b = ptr == ptrAddr
+                    b = ptrAddr == ptr
+                    b = ptr != ptrAddr
+                    b = ptr < ptrAddr
+                }
+            }"""
+        compileText(C64Target(), false, src16, outputDir, writeAssembly = false) shouldNotBe null
     }
 
     test("pointer long compatibility") {
@@ -1458,28 +1524,28 @@ main{
 
     sub start() {
 
-        thing(countries[0])
-        thing(countries[1])
+        thing(countries[0] as uword)
+        thing(countries[1] as uword)
 
         ^^Country @shared fp = 9999
         countries[0] = fp
         countries[1] = fp
 
-        thing(countries[0])
-        thing(countries[1])
+        thing(countries[0] as uword)
+        thing(countries[1] as uword)
 
         countries[0] = ^^Country : ["Indonesia", 285.72, 1904, 44]
         countries[1] = ^^Country : ["Congo", 112.83, 2344, 55]
 
-        thing(countries[0])
-        thing(countries[1])
+        thing(countries[0] as uword)
+        thing(countries[1] as uword)
 
         float fl
-        thing(countries[0].name)
+        thing(countries[0].name as uword)
         thing(countries[0].area)
         thingb(countries[0].code)
         fl = countries[0].population
-        thing(countries[1].name)
+        thing(countries[1].name as uword)
         thing(countries[1].area)
         thingb(countries[1].code)
         fl = countries[1].population
@@ -1920,6 +1986,51 @@ main {
         ; verify the writes landed, independent of struct layout details
         if v != 7777 { sys.exit(7) }
         if backing[1] != 7777 { sys.exit(8) }
+
+        ; success marker (exit status is not observable through VmRunner)
+        pokew($4400, $c0ba)
+        sys.exit(0)
+    }
+}"""
+        val result = compileText(VMTarget(), false, src, outputDir)!!
+        val virtfile = result.compilationOptions.outputDir.resolve(result.compilerAst.name + ".p8ir")
+        VmRunner().runAndTestProgram(virtfile.readText(), true) { vm ->
+            vm.memory.getUW(0x4400u).toInt() shouldBe 0xc0ba      // all in-program checks passed
+        }
+    }
+
+    test("parenthesized indexed dereference base works as expression and assignment target on VM") {
+        val src=$$"""
+%zeropage basicsafe
+main {
+    struct Node {
+        ^^uword q
+        uword[4] vals
+        uword x
+    }
+
+    sub start() {
+        uword[4] backing
+        uword[4] backing2
+        ^^Node arena = memory("arena", 64, 0)
+        arena.q = &backing
+        arena[1].q = &backing2
+        arena[1]^^.vals[1] = 999
+        arena[1]^^.q[2] = 333
+
+        uword a = (arena[1]^^).vals[1]
+        (arena[1]^^).x = 5
+        (arena[1]^^).x += 7
+        uword b = (arena[1]^^).x
+        uword c = (arena[1]^^).q[2]
+        ^^uword qp = (arena[1]^^).q^^
+        uword d = qp[2]
+
+        ; verify the writes landed, independent of struct layout details
+        if a != 999 { sys.exit(7) }
+        if b != 12 { sys.exit(8) }
+        if c != 333 { sys.exit(9) }
+        if d != 333 { sys.exit(10) }
 
         ; success marker (exit status is not observable through VmRunner)
         pokew($4400, $c0ba)
@@ -2489,9 +2600,9 @@ main {
         db.first.negative = 0
         db.first = 0
 
-        func(db.first)
-        func(db.first.negative)
-        func(db.first.negative.animal)
+        func(db.first as uword)
+        func(db.first.negative as uword)
+        func(db.first.negative.animal as uword)
     }
 
     sub func(uword arg) {
@@ -3320,11 +3431,11 @@ main {
     sub start() {
         ^^Mblock mb = 4000
 
-        uword @shared temp
+        long @shared temp
         temp = mb
         temp += 64
 
-        uword @shared intermediary
+        long @shared intermediary
         intermediary = mb
         temp = intermediary
         temp += 64

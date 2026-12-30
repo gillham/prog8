@@ -2,7 +2,7 @@
 
 Bugs found while working on the `llvm` branch that are also on `master` and have nothing to do with the llvm targets
 or quad support. Each repro was checked on a compiler built from `master` at `8bcd17674`, the virtual and cx16 targets,
-and all of them still fail on `master` at `660915201`.
+and all of them still fail on `master` at `ee87dea64`.
 "Branch" says whether `llvm` already has a fix that could be sent upstream.
 
 Keeping the list: add new items at the end with the next number, and remove an item once its repro passes on `master`.
@@ -33,11 +33,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
 - Repro: `uword low = 5`, `uword x = 0 - low`: `value type word doesn't match target type uword` with optimization;
   `-noopt` compiles it and gives 65531.
 - Branch: fixed, `ExpressionSimplifier` only rewrites `0 - x` for signed operands.
-
-**U6. A local pointer initialized with a cast literal crashes the compiler**
-- Repro: `^^ubyte @shared p = $1000 as ^^ubyte` in a subroutine: `IllegalArgumentException: numeric literal typecast
-  should have been resolved at the compiler Ast level`.
-- Branch: fixed.
 
 **U7. 6502: indexing a uword or pointer struct field uses the field's own address**
 - Repro: `struct Node { ubyte kind  uword data }`, `^^Node n = ^^Node : [1, &buf]`, `ubyte v = 5`, `n.data[2] = v`
@@ -139,12 +134,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
   is the loop body.
 - Branch: fixed, both declarations go in the subroutine.
 
-**U25. `repeat 1` crashes the IR code generator without optimizations**
-- Repro: `repeat 1 { count++ }` (or a variable that is folded to 1) compiled with `-noopt` for virtual stops with an
-  internal error, "defer should have been transformed". `IRCodeGen.translate(PtRepeatLoop)` translates all children
-  of the loop for a count of 1, which includes the count itself.
-- Branch: fixed, it translates only the loop body.
-
 **U26. A signed right shift of an array element at a constant index is a logical shift on the VM**
 - Repro: `byte[3] barray`, `barray[1] = -128`, `barray[1] >>= 1` gives 64 instead of -64 on virtual; the same for
   `word` arrays, split or not. `compiler/test/arithmetic/bitshift2.p8` reports it as ">> b array error". With a
@@ -164,14 +153,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
   `java.lang.ArrayIndexOutOfBoundsException` from `Memory.getUB` with a stack trace, which looks like a compiler crash.
 - Branch: fixed, `Memory` throws a `MemoryAccessException` with the address, and the VM reports it as a VM error with
   the instruction and the nearest source line, and ends with exit status 1.
-
-**U30. A load through a pointer variable is fused with its increment past a second read of the variable**
-- Repro: `sub scan(^^ubyte s)` with `while s^^ != 0 { txt.chrout(s^^)  c = s^^ & $ff  txt.chrout(lsb(c))  s++ }` and
-  `scan("abc")` prints `ab bc c` on virtual instead of `aa bb cc` (right with `-noopt`; verified on `master` 77d45b5e1).
-  `IRPeepholeOptimizer.fusePointerPostInc` turns the first load and the `incm` into `LOADP_INC`, which moves the
-  increment before the second read; `fuseLoadExtend` had made that read a `LOADIZ`, which the pass skips.
-- Branch: fixed, the fusion is skipped when an instruction or a call between the load and the `incm` can access the
-  pointer variable.
 
 **U31. `min` and `max` of two ubyte expressions on 6502 ignore one operand**
 - Repro: `ubyte a = 15`, `ubyte b = 55`, `ubyte r = min(1 + a, b - 2)` gives 53 instead of 16 on c64 and cx16, with and
@@ -348,11 +329,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
 - Branch: fixed; a long index keeps all its bits and a signed index its sign when pointers are wider than 16 bits
   (`pointerIndexOffset` in `IRCodeGen.kt`).
 
-**U56. `repeat` with a constant count above 65536 is an internal error on the IR targets**
-- Where: `codeGenIntermediate/IRCodeGen.kt`, `translate(repeat: PtRepeatLoop)`: `require(constRepeats in 1..65536)`.
-- Repro: `repeat 70000 count++` on virtual or qemu68k; `-check` passes.
-- Branch: fixed; a larger constant count uses the counted loop of a non-constant count.
-
 **U58. A multi-value return loses its later values when the first one calls a subroutine that returns several**
 - Where: `codeGenIntermediate/IRCodeGen.kt`, the translation of a `return` with several values: it stores the
   later values in their return slots before it evaluates the first one, whose call overwrites those slots.
@@ -426,14 +402,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
   are correct.
 - Branch: fixed; the shortcuts only take an address-of that isn't of an element, and the TODOs fall back to the
   generic code, which computes the element's address.
-
-**U67. `-newcodegen`: an uninitialized array reserves one byte per element unless it holds floats**
-- Where: `codeGenNew6502/AsmGen.kt`, `emitUninitializedVariable`: the size of an array in BSS is its length times 1,
-  or times 5 for floats, so arrays of struct instances, `@nosplit` word arrays and long arrays get too little room
-  and overlap the variables after them.
-- Repro: `Point[4] points` with a 5-byte struct followed by `ubyte[32] after`, `-target cx16 -newcodegen`: the
-  assembly has `p8v_points .fill 4`, and clearing the points overwrites `after`. The same from a `.p8ir` file.
-- Branch: fixed; the size is the target's memory size of the whole array type.
 
 **U68. The Amiga targets' `txt.width()` and `txt.height()` are always 80 by 25**
 - Not a bug: a follow-up, so the m68k targets match llvm32/64 when the Amiga port starts.
@@ -598,13 +566,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
   -123.75 gives -124, on qemu68k, also with `-noopt`.
 - Branch: fixed; `fintrz` before the move.
 
-**U85. A float array initializer is stored as integers on the m68k targets**
-- Where: `codeGenM68k/AsmGen.kt`, `emitInitializedVariable`: an array with 4-byte elements gets `dc.l` and every value
-  goes through `toInt()`, float arrays included.
-- Repro: `float[3] table = [1.5, -2.25, 100.0]` is `dc.l 1,-2,100` in the .asm and prints 0.0, NaN and 0.0 on qemu68k,
-  also with `-noopt`. A float scalar is right (`dc.s`).
-- Branch: fixed; float arrays are `dc.s`.
-
 **U86. A multi-value return can lose a value on the m68k targets when the first target is kept in a register**
 - Where: `codeGenIntermediate/StackFrameLayout.kt` (promotion of a local with at least `M9_PROMOTION_MIN_REFS` (6)
   references to a vreg) and `codeGenM68k/RegisterAllocator.kt`: the vregs that read the return registers are
@@ -696,19 +657,9 @@ Keeping the list: add new items at the end with the next number, and remove an i
 - Branch: fixed; `VariousCleanups` rewrites `&constptr[i]` to the constant address plus the index also for a const
   pointer.
 
-**U104. Array elements as targets of a multi-value assignment crash the compiler**
-- Repro: `bugs/u104_multi_assign_array_elements.p8`: `wa[1], ba[0] = multi()`: NullPointerException in `Inliner.after`.
-- Branch: fixed; the Inliner copies each target of the multi-value assignment instead of rebuilding it from its
-  identifier.
-
 **U105. `pokebowl` crashes the 6502 code generator**
 - Repro: `bugs/u105_pokebowl.p8`: `pokebowl(&mem, bb)`: AssemblyError "sizeof must have been replaced with a constant".
 - Branch: fixed; the 6502 builtin dispatch handles `pokebowl` like `pokebool`.
-
-**U106. `repeat` with a negative count crashes the compiler**
-- Repro: `bugs/u106_repeat_negative.p8`: `repeat -1`: AssemblyError "invalid number of iterations" (cx16),
-  "repeat count out of range 1..65536" (virtual). An error message with the position is expected.
-- Branch: fixed; a negative constant repeat count is a checker error.
 
 **U107. `xor` of a bool with itself crashes the compiler**
 - Repro: `bugs/u107_xor_same_operand.p8`: `t xor t`: IllegalArgumentException "use PtBool instead" (`PtNumber`).
@@ -724,21 +675,11 @@ Keeping the list: add new items at the end with the next number, and remove an i
   types! WORD and LONG" on virtual.
 - Branch: fixed; a uword operand is zero-extended to the address type before the string compare syscall.
 
-**U110. An array of structs with long fields crashes the 6502 code generator**
-- Repro: `bugs/u110_array_of_structs_of_longs.p8`: `things[1].a` with `struct E8 { long a  long b }`:
-  NotImplementedError "read long" (`AssignmentAsmGen`).
-- Branch: fixed; the 6502 code generator reads a long field through the struct element pointer.
-
 **U111. Dereferencing an element of an array of typed pointers crashes the compiler**
 - Repro: `bugs/u111_deref_indexed_pointer_array.p8`: `values[3]^^` with `^^word[10] values`: NotImplementedError
   "cannot translate ArrayIndexedPtrDereference" (`CodeDesugarer`).
 - Branch: fixed; `z[i]^^` becomes a `peekX(z[i])` call wherever it is used as a value; a non-numeric element type is an
   error.
-
-**U112. `swap` of a variable and an array element crashes the 6502 code generator**
-- Repro: `bugs/u112_swap_variable_and_element.p8`: `swap(ub, arr[1])`: NotImplementedError "swap bytes not supported
-  yet for these expressions".
-- Branch: fixed; the 6502 swap falls back to a temporary variable for every combination it has no special code for.
 
 **U113. `%` on floats crashes the code generators instead of being a compile error**
 - Repro: `bugs/u113_float_remainder.p8`: `f % 2.0`: NotImplementedError "float expression operator %" (cx16),
@@ -750,12 +691,6 @@ Keeping the list: add new items at the end with the next number, and remove an i
   "variable-step for loops over long ranges are not supported by the legacy 6502 code generator" with a stack trace.
   `TestVariableStepForLoops6502` expects this limitation; it should be an error message with the source position.
 - Branch: fixed; a checker error for 6502 targets (without `-newcodegen`).
-
-**U115. A one-line `%ir` block with two instructions crashes the IR parser**
-- Repro: `bugs/u115_kotlin_testprog8parser_1137.p8` (from `TestProg8Parser.kt`, which uses `writeAssembly = false`):
-  `%ir {{ load.b r0.b,#1.b return }}` on virtual: IRParseException "LOAD: immediate operand needs an explicit type".
-- Branch: fixed; a line of inline IR with several instructions is split into one line per instruction, and invalid
-  inline IR is a compile error with the position of the `%ir` block.
 
 **U116. `-varshigh` on a target without high ram stops with a stack trace**
 - Repro: `bugs/u116_pet32_varshigh.p8` with `-target pet32 -varshigh 1`: AssemblyError "current compilation target
@@ -915,3 +850,28 @@ Keeping the list: add new items at the end with the next number, and remove an i
   screen and patches `_screenrows` gets the colour in other memory; `setclr._colorrows` has the right address.
 - Repro: make row 0 of `setchr._screenrows` `$5000` and call `txt.setcc(3, 0, 2, 5)`: the colour lands at `$2403`.
 - Branch: not fixed (library source; the screen at `$0400` is documented).
+
+**U139. A numeric literal cast to a typed pointer loses the pointer arithmetic**
+- Where: `compiler/astprocessing/VariousCleanups.kt`, `after(TypecastExpression)`: since 64526a65c a number cast to a
+  pointer type is replaced by the plain number, so the pointer type is gone before `+` is scaled.
+- Repro: `bugs/u139_pointer_literal_arithmetic.p8`: `pw = ($1234 as ^^uword) + 3` prints `$1237` where `$123a` is
+  expected (virtual, cx16, with and without optimization). `$12345 as ^^ubyte` on cx16 now says "can only cast uword
+  or long to pointer" instead of that the address is out of range.
+- Branch: fixed; the cast stays, as before 64526a65c.
+
+**U140. Two `swap` statements can get temporary variables with the same name**
+- Where: `compiler/astprocessing/CodeDesugarer.kt`, `after(Swap)`: the temporary is named from a counter of the
+  desugarer instance, which starts at 0 again in the next pass, while the first pass's declaration is still there.
+- Repro: `bugs/u140_swap_temp_name.p8`: `swap(ub, arr[1])` followed by `swap(warr[0], nwarr[1])` (a split and a
+  `@nosplit` word array) on cx16: "cannot assign word to byte" for the second swap.
+- Branch: fixed; a name already declared in the subroutine is skipped.
+
+**U141. A negative index through a pointer reads the wrong address on the virtual and m68k targets**
+- Where: `codeGenIntermediate/ExpressionGen.kt`: the indexed memory reference `[rPtr.p+disp+rIdx.w*scale]` of
+  f2d0c8fb8 takes byte and word indexes, signed ones included, while the VM and the m68k code generator zero-extend
+  the index register.
+- Repro: `bugs/u141_signed_pointer_index.p8`: `p[i]`, `pw[i]` and `peek(p + i)` with `byte i = -2` or `word wi = -3`
+  print `173 219 56286 173 219` on virtual and `0 0 0 0 0` on qemu68k, where `8 7 103 8 7` is expected (right on
+  `master` at 660915201).
+- Branch: fixed; on targets with pointers wider than 2 bytes a signed or wide index takes the path without the indexed
+  reference.

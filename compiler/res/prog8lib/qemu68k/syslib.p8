@@ -2,6 +2,7 @@
 
 %option no_symbol_prefixing, ignore_unused
 %import shared_m68k_memory_routines
+%import shared_m68k_endian_helpers
 
 qemu {
     %option force_output
@@ -192,10 +193,10 @@ qemu {
             movem.l d3-d7/a2-a3,-(sp)
             bsr     qemu.bootinfo_ptr
             movea.l d0,a2           ; a2 = first record
-1$:         clr.l   d0
+1$:         moveq   #0,d0
             move.w  (a2),d0         ; tag
             beq     9$              ; BI_LAST
-            clr.l   d1
+            moveq   #0,d1
             move.w  2(a2),d1        ; total size
             move.l  d0,d4           ; save tag in d4
             move.l  d1,d5           ; save size in d5

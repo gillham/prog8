@@ -47,17 +47,19 @@ class AsmGen6502Internal (
     preassignedCallSiteIds: Map<PtAsmSub, UByte> = emptyMap()
 ) {
 
-    // 40, 50, 80 and 100 are deliberately absent: prog8_math's mul_byte_40/50/80/100 are wrong.
-    // They mask the multiplicand with `and #7` or `and #3` and index a small table, which only
-    // works if x*k mod 256 has that period. The true period is 256/gcd(k,256), i.e. 32, 128, 16
-    // and 64 entries respectively, so the tables are far too small (e.g. mul_byte_100 returns
-    // (x&3)*100, giving 0 for x=4 where the answer is 144). The generic expansion below computes
-    // them correctly in 8-11 instructions.
+    // 40, 50, 80 and 100 are deliberately absent: the removed table-based routines for them were
+    // wrong (their tables were smaller than the true period 256/gcd(k,256)). The generic expansion
+    // below handles them correctly in 8-11 instructions.
     internal val optimizedByteMultiplications = setOf(3,5,6,7,9,10,11,12,13,14,15,20,25)
-    // 320 and 640 are deliberately absent: mul_word_320/640 compute (low byte of x)*320/*640 and
-    // ignore the multiplicand's high byte, so they are wrong for any x >= 256 (the comment
-    // "msb in Y doesn't matter" is false). The generic expansion handles them in 27-29 instructions.
-    internal val optimizedWordMultiplications = setOf(3,5,6,7,9,10,12,15,20,25,40,50,80,100)
+    // 320 and 640 are deliberately absent: the removed routines ignored the multiplicand's high
+    // byte. The generic expansion handles them in 27-29 instructions.
+    internal val optimizedWordMultiplications = setOf(3,5,6,7,9,10,12,14,15,20,25,40,50,80,100)
+    // unsigned byte division by a constant, handled by prog8_math.div_byte_N.
+    // Powers of two are not listed, the optimizer turns those into shifts.
+    internal val optimizedByteDivisions = setOf(3,5,6,7,9,10,11,12,13,14,15,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,40,60)
+    // the divisors that also have a mul_byte_N routine, and therefore a mod_byte_N routine.
+    // 24, 30, 40 and 60 are exceptions: their mod_byte_N routine inlines the multiplication instead.
+    internal val optimizedByteRemainders = optimizedByteDivisions.intersect(optimizedByteMultiplications) + setOf(24,30,40,60)
 
     // Thin wrappers over the shared expansion in codeCore, so this backend and codeGenNew6502 emit
     // an identical sequence. Works on the raw bit pattern, exactly like the hand-written
@@ -75,6 +77,25 @@ class AsmGen6502Internal (
         val expansion = byteShiftAddExpansion(value) ?: return false
         expansion.forEach { out("  $it") }
         return true
+    }
+
+    // Emits code that multiplies A (byte) by the given constant. Clobbers A, Y and P8ZP_SCRATCH_REG.
+    internal fun emitByteMultiplyByConstant(value: Int) {
+        when {
+            value in optimizedByteMultiplications -> out("  jsr  prog8_math.mul_byte_$value")
+            value in powersOfTwoInt -> {
+                val shifts = Integer.numberOfTrailingZeros(value)
+                if (shifts >= 8) out("  lda  #0") else repeat(shifts) { out("  asl  a") }
+            }
+            byteShiftAddExpansion(value) != null -> emitByteShiftAdd(value)
+            else -> out("  ldy  #$value |  jsr  prog8_math.multiply_bytes")
+        }
+    }
+
+    // Emits code that computes A = A % divisor for an unsigned byte, via the
+    // mod_byte_N subroutine (which reuses div_byte_N plus a multiply and subtract).
+    internal fun emitUnsignedByteRemainderByConstant(divisor: Int) {
+        out("  jsr  prog8_math.mod_byte_$divisor")
     }
 
     internal val loopEndLabels = ArrayDeque<String>()
@@ -191,7 +212,7 @@ class AsmGen6502Internal (
         // We cannot set a different 6502 CPU target for the 64tass assembler, because we still need to support the STP and WAI instructions...
         // so we have to scan for these instructions ourselves.
         val invalid = Regex("""\s*((rmb\s|smb\s|bbs\s|bbr\s)|(rmb[0-7]|smb[0-7]|bbs[0-7]|bbr[0-7]))""", RegexOption.IGNORE_CASE)
-        for((index, line) in asmLines.withIndex()) {
+        for([index, line] in asmLines.withIndex()) {
             if(line.length>=4 && invalid.matchesAt(line, 0)) {
                 errors.err(
                     "invalid assembly instruction used (not compatible with the 65816 CPU): ${line.trim()}",
@@ -306,6 +327,23 @@ class AsmGen6502Internal (
         val instance = symbolTable.lookup(scopedName) as? StStructInstance
             ?: throw AssemblyError("not a direct struct instance variable: ${identifier.name} ${identifier.position}")
         return structInstanceLabel(instance)
+    }
+
+    // Returns the absolute address (label or hex) of a direct single struct instance field access,
+    // or null if the pointer is not a direct struct instance field (or is a dereference, or has an
+    // array index / chain); derefLast means the field content is a pointer that must be followed.
+    internal fun directStructInstanceFieldAddress(pointer: PtPointerDeref): String? {
+        if (pointer.derefLast) return null
+        val startpointer = pointer.startpointer
+        if (!startpointer.type.isStructInstance) return null
+        if (pointer.chain.size > 1) return null
+        val label = structInstanceLabelForIdentifier(startpointer)
+        val fieldOffset = if (pointer.chain.isEmpty()) 0 else {
+            val struct = startpointer.type.subType as? StStruct ?: return null
+            val field = struct.getField(pointer.chain[0], program.memsizer)
+            field.second
+        }
+        return if (fieldOffset == 0) label else "$label+$fieldOffset"
     }
 
     fun unwrapCasts(expr: PtExpression): PtExpression {
@@ -1188,14 +1226,15 @@ class AsmGen6502Internal (
 
         when (stmt.count) {
             is PtNumber -> {
-                val iterations = (stmt.count as PtNumber).number.toInt()
+                val number = (stmt.count as PtNumber).number
+                val iterations = number.toLong()
                 when {
-                    iterations == 0 -> {}
-                    iterations == 1 -> translate(stmt.statements)
-                    iterations > 65536 -> repeatLongCount(iterations.toLong(), stmt)
-                    iterations !in 0..65536 -> throw AssemblyError("invalid number of iterations")
-                    iterations <= 256 -> repeatByteCount(iterations, stmt)
-                    else -> repeatWordCount(iterations, stmt)
+                    number < 0.0 -> {}
+                    iterations == 0L -> {}
+                    iterations == 1L -> translate(stmt.statements)
+                    iterations > 65536L -> repeatLongCount(iterations, stmt)
+                    iterations <= 256L -> repeatByteCount(iterations.toInt(), stmt)
+                    else -> repeatWordCount(iterations.toInt(), stmt)
                 }
             }
             is PtIdentifier -> {
@@ -1642,10 +1681,10 @@ $repeatLabel""")
                         pla
                         sta  ($name2),y""")
                 } else {
-                    val (zpVar, offset) = pointerGen.deref(v1, true)
+                    val [zpVar, offset] = pointerGen.deref(v1, true)
                     require(offset == 0.toUByte())
                     out("  lda  $zpVar |  ldy  $zpVar+1 |  sta  P8ZP_SCRATCH_W1 |  sty  P8ZP_SCRATCH_W1+1")
-                    val (zpVar2, offset2) = pointerGen.deref(v2, true)
+                    val [zpVar2, offset2] = pointerGen.deref(v2, true)
                     require(offset2 == 0.toUByte())
                     out("  lda  $zpVar2 |  ldy  $zpVar2+1 |  jsr  prog8_lib.swap_words")
                 }
@@ -1775,10 +1814,10 @@ $repeatLabel""")
                     sty  $varname1+3""")
             }
             else if(swap.target1.pointerDeref!=null && swap.target2.pointerDeref!=null) {
-                val (zpVar, offset) = pointerGen.deref(swap.target1.pointerDeref!!, true)
+                val [zpVar, offset] = pointerGen.deref(swap.target1.pointerDeref!!, true)
                 require(offset == 0.toUByte())
                 out("  lda  $zpVar |  ldy  $zpVar+1 |  sta  P8ZP_SCRATCH_W1 |  sty  P8ZP_SCRATCH_W1+1")
-                val (zpVar2, offset2) = pointerGen.deref(swap.target2.pointerDeref!!, true)
+                val [zpVar2, offset2] = pointerGen.deref(swap.target2.pointerDeref!!, true)
                 require(offset2 == 0.toUByte())
                 out("  lda  $zpVar2 |  ldy  $zpVar2+1 |  jsr  prog8_lib.swap_longs")
             }
@@ -1862,10 +1901,10 @@ $repeatLabel""")
                     jsr  floats.swap_floats""")
             }
             else if(swap.target1.pointerDeref!=null && swap.target2.pointerDeref!=null) {
-                val (zpVar, offset) = pointerGen.deref(swap.target1.pointerDeref!!, true)
+                val [zpVar, offset] = pointerGen.deref(swap.target1.pointerDeref!!, true)
                 require(offset == 0.toUByte())
                 out("  lda  $zpVar |  ldy  $zpVar+1 |  sta  P8ZP_SCRATCH_W1 |  sty  P8ZP_SCRATCH_W1+1")
-                val (zpVar2, offset2) = pointerGen.deref(swap.target2.pointerDeref!!, true)
+                val [zpVar2, offset2] = pointerGen.deref(swap.target2.pointerDeref!!, true)
                 require(offset2 == 0.toUByte())
                 out("  lda  $zpVar2 |  ldy  $zpVar2+1 |  jsr  floats.swap_floats")
             }
@@ -1965,8 +2004,14 @@ $repeatLabel""")
     }
 
     private fun translate(stmt: PtConditionalBranch) {
-        if(stmt.trueScope.children.isEmpty() && stmt.falseScope.children.isNotEmpty())
-            throw AssemblyError("only else part contains code, shoud have been switched already")
+        if(stmt.trueScope.children.isEmpty() && stmt.falseScope.children.isNotEmpty()) {
+            val instruction = branchInstruction(stmt.condition, false)
+            val endLabel = makeLabel("branch_end")
+            out("  $instruction  $endLabel")
+            translate(stmt.falseScope)
+            out(endLabel)
+            return
+        }
 
         val jump = stmt.trueScope.children.firstOrNull() as? PtJump
         if(jump!=null) {
@@ -2081,9 +2126,9 @@ $repeatLabel""")
                 translateFunctionCall(fcall)
                 
                 // Move each return value from the called function's return registers to our return registers
-                calledReturnRegs.zip(returnRegs).forEachIndexed { index, (fromRegTo, toRegTo) ->
-                    val (fromReg, fromType) = fromRegTo
-                    val (toReg, toType) = toRegTo
+                calledReturnRegs.zip(returnRegs).forEachIndexed { index, [fromRegTo, toRegTo] ->
+                    val [fromReg, fromType] = fromRegTo
+                    val [toReg, toType] = toRegTo
                     require(fromType == toType) { "return type mismatch at position $index" }
 
                     if(fromType.isFloat) {
@@ -2725,7 +2770,7 @@ $repeatLabel""")
                 if(preferZeropage) {
                     val result = zeropage.allocate(counterVar, DataType.forDt(dt), null, stmt.position, errors)
                     val address = result.fold(
-                        success = { (val addr = address) -> addr },
+                        success = { it.address },
                         failure = { null }
                     )
                     asmInfo.extraVars.add(Triple(dt, counterVar, address))  // null: allocate normally

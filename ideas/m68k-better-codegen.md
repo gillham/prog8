@@ -1,7 +1,7 @@
 # M68k Codegen Quality Improvements (open items)
 
-Trimmed to the items still open. Completed tiers and their measurement notes
-have been removed; see git history for the full record. Ordered roughly by
+Trimmed to the items still open; newly completed items are marked [DONE].
+Completed tiers and their measurement notes have been removed; see git history for the full record. Ordered roughly by
 complexity/impact.
 
 ## Tier 4 - Register allocation & spilling (weeks)
@@ -93,38 +93,33 @@ complexity/impact.
 - Tighten `UnusedCodeRemover` / `VregRenumber` for m68k-specific spill patterns.
 - **Effort**: medium.
 
-### 5.3 Pointer-indexed array access: keep index + scale in the IR memory reference
-- **Problem**: pointer-indexed element access (`values[pos]` on `^^uword`)
-  pre-folds the element scale into a long index register; the backend
-  materializes ~9 instructions per access and cannot use hardware scaling.
-- **Fix**: teach the IR about a register-held pointer base with a scaled index
-  (extend `MemoryReference.Indexed` with a `pointer`-vreg base, or add an
-  indexed variant of `MemoryReference.Indirect`); emit `LOADI/STOREI
-  [rPtr + rIdx.w * eltSize]` and let the scale disappear.
-- Scope/gate: shared `intermediate` change - `IRTextCodec`, register-use
-  accounting, `mapRegisters`/renumber, and the VM interpreter must all handle
-  the new shape. 6502 codegen is unaffected.
-- **Benefit**: fewer instructions per pointer-indexed access (9 -> 3 on 68020
-  with a `.l` index, ~1.7x on 68000); helps all m68k programs using
-  pointer-indexed loops.
-- **Effort**: large.
+### 5.3 Pointer-indexed array access: keep index + scale in the IR memory reference [DONE]
+- **Done.** `MemoryReference.IndirectIndexed` combines a pointer base register
+  with a scaled index register and displacement, e.g. `loadi.w r1.w,[r2.p+4+r3.w*2]`.
+  `LOADI`/`STOREI` (and the extending/zero indirect forms) accept it, and the
+  IR text codec, register-use accounting, `mapRegisters`, peephole safety checks
+  and VM interpreter handle it.
+- The IR generator keeps pointer indexing in this shape on 32-bit-pointer
+  targets (m68k and virtual), eliminating the separate scale and `ADDR`
+  instructions; 6502 still computes the address first. m68k emits scaled
+  indexed addressing on 68020+, manual index scaling on 68000, and folds large
+  displacements into the base pointer when the addressing mode cannot encode
+  them. This covers pointer-indexed loads/stores and pointer-indexed struct
+  fields.
+- Tests: `TestStructuredOperands`, `TestInstructions`, `TestIRTextCodec`,
+  `TestVm`, and `TestInstructionSelectionOptimizations` (68020 scaled,
+  allocated registers, 68000 manual scaling/large offset, float).
 
-### 5.5 Pre-decrement load/store: `LOADP_DEC` / `STOREP_DEC`
-- **Problem**: backward traversal and stack-like access currently need a
-  separate decrement plus a load or store. M68K can do this in one
-  instruction with pre-decrement addressing, but the IR only has the
-  post-increment pair `LOADP_INC`/`STOREP_INC`. 
-- **Fix**: add `LOADP_DEC` and `STOREP_DEC`, mirroring `LOADP_INC` and
-  `STOREP_INC`. Semantics: decrement the pointer by `sizeof(type)` first,
-  then load or store at the new address. M68K lowers this to `move.s (-(An)),Dn`
-  or `move.s Dn,-(An)` (with staging if the pointer is not already in an
-  address register). new6502 lowers it to decrement plus indirect access.
-- Scope/gate: shared `intermediate` change - new opcodes, `IRTextCodec`,
-  reader/writer, validation, VM interpreter, and both codegens.
-- 68000 and 68020+ both support pre-decrement addressing.
-- **Benefit**: one IR instruction and one M68K instruction instead of a
-  separate decrement plus access; simpler codegen for backward walks.
-- **Effort**: medium.
+### 5.5 Pre-decrement load/store: `LOADP_DEC` / `STOREP_DEC` [DONE]
+- **Done.** `LOADP_DEC`/`STOREP_DEC` are in the IR schema, IR text codec,
+  VM, m68k (lowering to `-(a0)`), new6502 (decrement plus indirect
+  access), and the IR peephole optimizer (`fusePointerPreDec`, matching
+  `decm`/`subim` decrements plus the access).
+- Tests: `TestVm` ("vm execution: LOADP_DEC/STOREP_DEC pre-decrement the
+  pointer before the access"), `TestIRPeepholeOpt` pointer pre-decrement
+  fusion cases, and `TestM68k` ("pointer pre-decrement fuses to -(a0)
+  on qemu68k", "typed word pointer pre-decrement fuses subim to -(a0)
+  on qemu68k").
 
 ### 5.4 Memory-based multi-value return convention [low priority]
 - **Problem**: multi-return subroutines return their values in d0, d1, d2, ...
@@ -144,151 +139,190 @@ complexity/impact.
   preserved because the result area lives in the caller's frame.
 - **Effort**: large; supersedes 4.6 if ever done (4.6 becomes unnecessary).
 
-## IR peephole: eliminate double pointer reload in `read_le_word`-like patterns
+### 5.6 Register argument passing [DONE]
+- **Status**: implemented for framed normal `sub` routines. Up to two scalar integer
+  parameters use `d0/d1`, two typed pointer parameters use `a0/a1`, two float parameters
+  use `fp0/fp1`; remaining or non-promotable parameters stay in the word-packed stack
+  area. The callee materializes register arguments into vregs with `LOADHR` at entry.
+  `asmsub`/`extsub` parameters keep their explicit annotation-driven registers.
+  The original plan and constraints are kept below as the implementation record.
+- **Idea**: a deterministic register convention derived from the callee's signature
+  (all normal calls are direct and compiled together, so caller and callee derive the same
+  split from `IRSubroutine.parameters`): e.g. first integer scalar(s) in D0/D1, first
+  pointer(s) in A0/A1, first float(s) in FP0/FP1, rest on stack. This is the m68k
+  "register" convention (SAS/C `__regargs`, the AmigaOS library ABI, FPC's `register`
+  convention); note that the System V m68k ABI itself passes all arguments on the stack.
+  Apply it only where it measurably wins (small scalar signatures).
+- **Why not more registers**: `d0/d1/a0/a1/fp0/fp1` are the only registers already dead
+  at every call (caller-saved scratch, outside the allocator pool), so using them costs
+  no register pressure and no save/restore. More argument registers would have to come
+  from the allocatable callee-saved pool (`d2-d6`, `a2-a4`, `a6` on non-Amiga targets,
+  `fp2-fp7`; `d7` is the loop counter, `a5` the frame pointer, `a6` the AmigaOS library
+  base, `a7` the stack pointer): either the caller spills live values around the call,
+  or the callee adds `movem` save/restore, and byte/word arguments occupy a full 32-bit
+  register. The count per class is a tunable budget, not a hardware limit; start with
+  two per class and measure before raising it.
+- **Why it was deferred** (from `ideas/m68k-stack-memory-model.md` section 6.1,
+  preserved in `ideas/m68k-frames-followups.md` section 2, then moved to
+  `ideas/m68k-register-allocation.md` section 9 before that file was deleted):
+  - Its efficiency gain is downstream of a real register allocator. Without one,
+    every value lives in the memory `p8_regfile` and D0/D1/A0/A1 are translator
+    scratch, so passing an argument "in D0" merely replaces
+    `move.l x,-(sp)` with `move.l x,d0` at identical cost while adding
+    slot-clobber ordering hazards at the call site.
+  - It requires class-dependent argument splitting agreed exactly between caller,
+    callee entry, and frame layout; register-passed parameters need mandatory
+    copy-in to survive the first scratch clobber, destroying the uniform "all
+    parameters at positive offsets" storage model.
+  - It doubles the marshalling code paths and the test matrix (scalar, pointer,
+    float and arity combinations; Prog8 has no struct-by-value parameters).
+  - All-register cannot be absolute: struct-by-value parameters are arbitrarily
+    large memory objects with no register representation. The hybrid register
+    scheme (called "classic SysV m68k / Mac C ABI" in the old notes, although
+    System V m68k itself is all-stack) was previously the recommended starting
+    point and was rejected as the baseline, but kept as a follow-up.
+- **What already exists**:
+  - `CallLocation.HardwareRegister(CallingConventionSlot)` alongside `CallLocation.FrameSlot`
+    in `intermediate/src/prog8/intermediate/IRCalls.kt`.
+  - Caller lowering in `codeGenM68k/src/prog8/codegen/m68k/InstrControl.kt`:
+    `translateCall` / `translateArgument` already load `CallLocation.HardwareRegister`
+    arguments into any d/a/fp slot (including immediate forwarding and parallel-move
+    scheduling in `scheduleHardwareRegisterMoves`), and caller cleanup after `bsr` only
+    counts `FrameSlot` arguments (`pushedSlots` / `totalSize`).
+  - Callee side: `Opcode.LOADHR` / `Opcode.STOREHR` in `InstrLoadStore.kt` can load from
+    or store to a hardware register slot, and `StackFrameLayout` already has an entry-time
+    copy-in mechanism for parameters (`copyInParams`, plus M9 promotion).
+  - Register split: `d0/d1/a0/a1/fp0/fp1` are already `CALLER_SAVED` and `RESERVED`
+    (`M68kRegisterConvention`), outside the allocator pool (`d2-d6`, `a2-a4`, `a6` on
+    non-Amiga targets, `fp2-fp7`), so using them as argument registers costs no allocatable
+    registers.
+  - `M68kRegisterAllocator` already models fixed-register call boundaries
+    (`CallSiteRegisterEffects`) for `asmsub`/library calls, and `M68kAstChecker` rejects
+    register annotations on normal `sub` parameters on m68k (only `asmsub` may use them).
+- **Implemented by**:
+  - `StackFrameLayout.frameableSubroutine()` assigns `paramRegisters` per signature class
+    (`PARAM_REGISTER_LIMIT_PER_CLASS = 2`) and computes stack slots/`incomingSize` only
+    for stack-passed parameters; eligible register parameters are promoted to vregs and
+    get a `LOADHR` prologue. `rewriteCallArgumentLocations()` emits `HardwareRegister` or
+    `FrameSlot` locations and guards stack bytes against `incomingSize`.
+  - `M68kRegisterAllocator.forwardedCallArgVregs()` and `AsmGen.optimizeCallArguments()`
+    handle hardware-register arguments in mixed calls; stack-argument push folding avoids
+    vregs also used by hardware arguments.
+  - `InstrLoadStore` float `LOADHR` moves directly without clobbering another incoming FP
+    register.
+  - Tests: register/mixed/pointer/float argument coverage in
+    `compiler/test/codegeneration/TestM68k.kt`, mixed-call marshalling in
+    `codeGenM68k/test/TestStackFrameEmission.kt`, and constant hardware argument
+    forwarding in `codeGenM68k/test/TestM68kRegisterAllocator.kt`.
+  - amiga500 example sizes after implementation: `3d` 16956 -> 16868 bytes,
+    `beachballs` 21300 -> 21152 bytes.
+- **Original implementation plan (historical)**:
+  - Convention selection per subroutine signature: which parameters get which registers
+    (fixed limits per class, e.g. two integers, two pointers, two floats), derived
+    identically by caller and callee.
+  - `StackFrameLayout.rewriteCallArgumentLocations()`: currently rewrites every parameter
+    to `CallLocation.FrameSlot` and keeps one incoming area. It must split arguments between
+    `CallLocation.HardwareRegister` and `FrameSlot`, compute positive offsets and
+    `incomingSize` only from the stack-passed parameters, and keep the existing
+    caller/callee size guard (`pushedSize == incomingSizeByCallee[callee]`).
+  - Subroutine entry: materialize register-passed parameters into the frame slots or static
+    cells (simple version; mostly saves the caller's cleanup) or into IR vregs via `LOADHR`
+    so the body can keep them in registers. A real win requires the allocator to keep an
+    incoming value in a register across its live range without paying more in callee-saved
+    `movem` save/restore than it saves; using `d0/d1/a0/a1/fp0/fp1` directly until they are
+    clobbered would be a deeper allocator change (they are excluded from the pool and killed
+    at every call).
+  - Allocator and call-marshalling special cases: `M68kRegisterAllocator.fixedBoundaryEffects()`
+    and `CallSiteRegisterEffects` (fixed-register call boundary metadata),
+    `forwardedCallArgVregs()` and `AsmGen.optimizeCallArguments()` (immediate forwarding
+    currently only applies when all arguments are `HardwareRegister`), M9 promotion, and the
+    interaction with multi-return values in `d0..d7`/`fp0..fp7`.
+- **Where**: `ExpressionGen.kt` (`StSub` arguments are currently
+  `CallLocation.ParameterMemory`, rewritten to `CallLocation.FrameSlot` by
+  `StackFrameLayout.rewriteCallArgumentLocations`),
+  `codeGenIntermediate/src/prog8/codegen/intermediate/StackFrameLayout.kt` (frame layout and
+  call-boundary metadata; invoked from `M68kCodeGenerator.generate()` only for targets with
+  `supportsStackFrames`), `codeGenM68k/src/prog8/codegen/m68k/RegisterAllocator.kt`
+  (fixed-boundary register effects, immediate-forwarding eligibility),
+  `codeGenM68k/src/prog8/codegen/m68k/InstrControl.kt` (`translateCall`,
+  `translateArgument`, `scheduleHardwareRegisterMoves`, cleanup),
+  `codeGenM68k/src/prog8/codegen/m68k/AsmGen.kt` (`M68kRegisterConvention`,
+  `optimizeCallArguments`, `ImmediateCallOptimization`) and
+  `codeGenM68k/src/prog8/codegen/m68k/InstrLoadStore.kt` (`LOADHR` / `STOREHR`). The
+  original plan says: when this lands, fold immediate forwarding into the call-boundary
+  marshalling on allocator liveness and delete `ImmediateCallOptimization` (Stage 2 step 9).
+- **Constraints / exclusions**: subroutines whose address is taken or that are called
+  indirectly (`on ... call` dispatch tables, interrupt handlers), `%option noframe`, and
+  legacy static-parameter subroutines must stay all-stack (or static), because their callers
+  are unknown or manage the stack themselves; `StackFrameLayout`'s frameability test already
+  excludes address-taken and indirect-call subs. `asmsub`/`extsub` and AmigaOS library calls
+  keep their explicit annotation-driven registers. Inline assembly referencing a parameter
+  still forces the static-cell `copyInParams` path.
+- **Tests and docs to update**:
+  `codeGenM68k/test/TestStackFrameEmission.kt`,
+  `codeGenM68k/test/TestM68kRegisterAllocator.kt`,
+  `codeGenM68k/test/TestInstructionSelectionOptimizations.kt`,
+  `compiler/test/codegeneration/TestM68k.kt`,
+  `compiler/test/TestCompilerOnExamples.kt` (expected sizes), and
+  `docs/source/technical.rst` ("M68K memory model and calling convention"). The written
+  `.p8ir` contains whatever `StackFrameLayout` produced, so doing the convention change as a
+  backend-only pass after IR generation (like `framePointerOmitted` in `M68kCodeGenerator.kt`)
+  is an option if VM compatibility matters.
+- **Effort**: medium-high; changes the ABI of every normal subroutine, so caller and callee
+  lowering, frame layout, the allocator, tests and `docs/source/technical.rst` all have to
+  agree, and the payoff depends on how well the allocator can keep incoming values in
+  registers.
 
-Status: not yet implemented. The double pointer reload itself still remains;
-the two related improvements in Scope below are done and merged.
-
-### Problem
-
-The wavc `read_le_word` subroutine (and similar byte-pair readers in `shared_m68k_wavfile.p8`) loads its `pointer addr` argument from the stack twice:
-
-```asm
-p8b_wavfile.p8s_read_le_word:
-    link  a5,#0
-    move.l  8(a5),a2
-    move.b  (1,a2),d0
-    and.w  #$ff,d0
-    move.w  d0,d2
-    lsl.w   #8,d2
-    move.l  8(a5),a2        ; <-- same stack slot loaded again
-    move.b  (a2),d0
-    and.w  #$ff,d0
-    move.w  d0,d3
-    or.w    d3,d2
-    move.w  d2,d0
-    unlk  a5
-    rts
-```
-
-### Root cause
-
-The optimized IR contains two loads of the same parameter:
-
-```ir
-loadm.p  r14.p,[main.read_le_word.addr]
-loadiz.b r15.w,[r14.p+1]
-lsli.w   r15.w,#8.w
-loadm.l  r17.l,[main.read_le_word.addr]    ; same 4 bytes, typed as long
-loadiz.b r18.w,[r17.p]
-orr.w    r15.w,r18.w
-returnr.w r15.w
-```
-
-The unoptimized IR already had both loads typed as `loadm.p`; the optimizer rewrote the second one to `loadm.l`. Because the IR types differ, existing CSE / redundant-load elimination does not merge them.
-
-`IRInstruction` validation also requires operand types to match the instruction type, so a naïve `loadr.l r17, r14` is rejected when `r14` is typed pointer.
-
-### Scope
-
-This plan is **only** about the double reload. Two related improvements are tracked separately and implemented first:
-
-1. ~~Remove the dead `and.w #$ff` before a left shift by 8.~~ **Done.** The IR pattern is `loadiz.b X; lsli.w #N` (and the sign/zero-extending variants). For a left shift by `N >= resultSize - sourceSize`, the extension is dead because the shift discards all extended/sign-replicated bits. Implemented in the M68K backend (`InstrLoadStore.kt`): an extending load immediately followed by such a shift now emits just `move.<srcSize> M, dN` and lets the following shift operate on the narrow value directly. The temporary assembly peephole was removed.
-2. ~~Use the shorter `moveq #0, dN; move.b M, dN` idiom instead of `move.b M, dN; and.w #$ff, dN` for zero extension.~~ **Partial.** The masking was removed and loads now use `moveq #0, d0; move.<size> M, d0`. When the destination register is not `d0`, the backend still emits an extra `move.<size> d0, dN`. A further improvement is to target an allocated data register directly when the address resolution does not clobber it.
-
-### Proposed solution
-
-Add an IR-level redundant-load elimination pass to `IRPeepholeOptimizer.kt`.
-
-#### Rules
-
-1. Scan each code chunk for pairs of `LOADM`/`LOADI` instructions that read the same `MemoryReference`.
-2. Allow the pair when their types are memory-compatible:
-   - same type, or
-   - `POINTER` ↔ `LONG`/`UWORD`/`WORD` when the target pointer size is 4 bytes, or
-   - `WORD` ↔ `UWORD`.
-3. Require no intervening instruction with a memory write or other side effect.
-4. Replace the second load with a `LOADR` move. Reconcile the source register's type by emitting the move under the second load's type (the bits are identical).
-
-#### Alternative: backend-only fix
-
-A narrower fix is to let the M68K assembly generator keep a "last loaded frame slot → address register" cache. This avoids IR type issues but only helps M68K and does not reduce vreg pressure for the register allocator.
-
-The IR-level fix is preferred because it benefits every backend and removes the redundant virtual register.
-
-### Implementation notes
-
-- `removeDoubleLoadsAndStores()` in `IRPeepholeOptimizer.kt` is the natural place to extend; it already removes redundant `STOREM` after `LOADM`.
-- The pass must be careful with I/O addresses and aliasing: only eliminate loads from frame slots or named variables, not from raw absolute addresses that may be hardware registers.
-- `IRDataType` compatibility helper probably belongs in `RegisterPacker.kt` where a similar check already exists.
-
-### Testing
-
-1. Recompile `examples/amiga/wavc.p8` and verify `p8b_wavfile.p8s_read_le_word` loads `8(a5)` only once.
-2. Recompile `readle_test.p8` and check the generated IR no longer contains two `loadm` instructions for `addr`.
-3. Run the existing compiler tests and the m68k instruction-selection tests.
+## IR peephole: eliminate double pointer reload in `read_le_word`-like patterns [DONE]
+- **Done.** `removeRedundantLoads` in `IRPeepholeOptimizer.kt` reuses an earlier
+  compatible `LOADM`/`LOADI` result for a later load of the same memory reference
+  within a chunk, replacing the second load with a typed `LOADR` (or removing it
+  outright when the destination register is the same). Type compatibility (same
+  type, or `POINTER` with `LONG` on 4-byte pointers / `WORD` on 2-byte pointers)
+  lives in `RegisterPacker.memoryLoadTypesCompatible()`. Only frame-slot or
+  named-variable direct loads are deduplicated (not raw absolute addresses);
+  memory writes, control flow, side effects, and intervening register or
+  memory-reference register definitions are barriers.
+- Tests: `TestIRPeepholeOpt` ("redundant LOADM from same symbol becomes LOADR ...",
+  "redundant LOADM frame slot into another register becomes LOADR",
+  "redundant LOADM into the same register is removed",
+  "redundant LOADI from same indirect memory becomes LOADR", plus negative
+  compatibility and barrier cases).
 
 ## Assembly codegen improvements
 
-### A.6 Frame-slot traffic and the base-pointer clobber [STILL TODO - high complexity]
+### A.6 Frame-slot traffic and the base-pointer clobber [PARTIAL - copy coalescing DONE]
 - The six sorting routines contain 112 frame-slot loads and 15 stores; the hot
   ones are reloaded per statement and per loop test.
 - Concrete cause: the element address is computed *into* a2, clobbering the
   base pointer a2 already holds, so the base is reloaded (`move.l 10(a5),d6`)
   before every access. Keeping the base in one An and the target in another
   removes the reload.
-- Also: the double `loadr.w` (`move.w d3,d2` / `move.w d3,d4` for the same
-  vreg value) needs copy coalescing in the allocator.
-- **Status: STILL TODO.** Not a peephole pass. Requires changes to the m68k
-  code generator's register allocation and address computation. Days-to-weeks,
-  risks regressions across all m68k programs. Cannot be closed by AsmOptimizer
-  passes alone.
+- The double `loadr.w` (`move.w d3,d2` / `move.w d3,d4` for the same vreg value)
+  is fixed by allocator copy coalescing [DONE]: same-class width-compatible
+  `LOADR` copies with a dead source share a register, and `AsmOptimizer` drops
+  the resulting data self-moves when flags are dead. Amiga1200 example sizes:
+  444,676 -> 442,364 bytes (-2,312 across 39/40 files; 1,112 fewer asm lines).
+- **Status: PARTIAL.** Copy coalescing is done; the base-pointer clobber and
+  remaining frame-slot reloads are STILL TODO. That part is not a peephole pass;
+  it requires changes to the m68k code generator's register allocation and
+  address computation. Days-to-weeks, risks regressions across all m68k
+  programs. Cannot be closed by AsmOptimizer passes alone.
 
-### A.7 Constant indexed store as an immediate
-- Problem: `STOREX` stages the value in `d1` and then stores it:
-  `move.s d1,(a0,dN.w*scale)`. When the stored value is a compile-time
-  constant, the value register is unnecessary.
-- Example from `examples/test.p8`:
-  ```asm
-  move.b  #99,d2
-  move.b  d2,(a0,d3.w)
-  ```
-  could become:
-  ```asm
-  move.b  #99,(a0,d3.w)
-  ```
-- Fix: in `InstrLoadStore.kt`, recognize `STOREX` whose value register is
-  defined by an immediately preceding `LOAD` immediate and emit the immediate
-  directly to the resolved target. Keep the `d1` staging for non-constant
-  values. The indexed target must still be resolved first, including any
-  address/index setup.
-- Scope/gate: backend-only optimization; no IR change. Must preserve I/O
-  address handling and must not reorder across side effects.
-- Benefit: one fewer instruction and one fewer register per constant indexed
-  store.
-- Effort: small-medium.
+### A.7 Constant indexed store as an immediate [DONE]
+- **Done.** `LOAD` immediate definitions feeding `STOREX`/`STOREI` are emitted
+  directly as immediate memory stores; the dead `LOAD` is suppressed when the
+  register has no other uses. `d1` staging remains for non-constant values.
+  A store whose value register is also its index is never folded, so the
+  register's defining load survives for the memory reference.
+- Tests: `TestInstructionSelectionOptimizations` ("constant indexed store writes the immediate directly (A.7)").
 
-### A.8 Zero-extension directly into the destination register
-- Problem: `LOADMZ` and `LOADMS` currently load into `d0` and then move to
-  the destination:
-  ```asm
-  moveq   #0,d0
-  move.b  M,d0
-  move.w  d0,dN
-  ```
-  The `and.w #$ff` masking was already removed, but the `d0` staging remains.
-- Fix: when the destination is an allocated data register and address
-  resolution does not clobber that register, emit:
-  ```asm
-  moveq   #0,dN
-  move.b  M,dN
-  ```
-  Keep the `d0` path for address-register or memory destinations, or when
-  the address resolution needs `d0`.
-- Scope/gate: backend-only. Must invalidate the `d0` cache correctly and
-  preserve the existing dead-extension optimization.
-- Benefit: one fewer move per zero-extending load.
-- Effort: small.
+### A.8 Zero-extension directly into the destination register [DONE]
+- **Done.** `LOADMZ`/`LOADMS`/`LOADMZL`/`LOADMSL` and the indirect extending
+  loads target an allocated data register directly (`moveq #0,dN; move.b M,dN`,
+  or load + `ext`), avoiding the `d0` bounce. The `d0` path remains for
+  non-data-register destinations and when the destination is the index register.
+- Tests: `TestInstructionSelectionOptimizations` ("extending loads target an allocated data register directly (A.8)").
 
 ### A.9 Caller-saved temporaries for values dead across calls
 - Problem: the allocator only colors into `d2-d6` and `a2-a4`; `d0` and
@@ -306,38 +340,113 @@ The IR-level fix is preferred because it benefits every backend and removes the 
 - Benefit: smaller prologues/epilogues and less register pressure.
 - Effort: medium-high.
 
-### A.10 Direct push from memory for call arguments
-- Problem: an argument register is often loaded from memory and then pushed:
-  ```asm
-  move.b  (a0,d2.w),d3
-  move.b  d3,-(sp)
-  ```
-  M68K can push directly from memory:
-  ```asm
-  move.b  (a0,d2.w),-(sp)
-  ```
-- Fix: a narrow backend peephole or argument-emission special case when the
-  argument register is defined by an immediately preceding memory load and
-  the address/index registers are unchanged.
-- Scope/gate: backend-only; must not cross calls, stores, or address
-  register updates.
-- Benefit: one fewer instruction and register per such argument.
-- Effort: medium.
+### A.10 Direct push from memory for call arguments [DONE]
+- **Done.** Each stack argument whose register is defined by a
+  `LOADM`/`LOADX` earlier in the same chunk is pushed directly from
+  the memory operand (`move.s source,-(sp)`), and the dead load is suppressed.
+  (`LOADI`'s indirect operand is never pushable, so it is not considered.)
+  Address/index registers must remain unchanged between the load and the call;
+  this includes any other vreg that shares an index register's physical
+  register, since the push re-reads that register at the call. Intervening
+  memory writes and unsafe forms fall back to the register push.
+- Tests: `TestInstructionSelectionOptimizations` ("stack call argument pushes
+  directly from memory (A.10)", "all stack call arguments push directly from
+  memory (A.10)", "stack call argument is not pushed directly when memory
+  changes after the load (A.10)", "stack call argument is not pushed directly
+  when the index register is reused before the call (A.10)", "earlier stack
+  argument falls back to a register push when a later load reuses its index
+  register (A.10)").
 
-### A.11 Target-gate the D6/A6 AmigaOS handling
-- The `(a6)` D6-write heuristic in `M68kSaveRules.unsavedWrites` is now
-  target-gated (fixed): `AstChecker` skips it on non-Amiga targets, so
-  `qemu68k` no longer warns on ordinary indirect calls through A6.
-- Optional related win still open: make `M68kRegisterConvention.RESERVED`
-  target-dependent so `a6` joins the allocatable address pool on `qemu68k` (no
-  OS calls exist there, so nothing reloads it). On the amiga targets
-  un-reserving `a6` is also mechanically possible (d6 already lives the
-  "allocatable but killed at every OS call site" life), but hand-written asm in
-  `asmsub` bodies may use a6 for OS calls without the compiler knowing, so it
-  would need an inline-asm a6 guard like the existing A5 frame-pointer check;
-  benefit on amiga is modest because the library-base reload kills a6 at every
-  OS call anyway.
-- Effort: small-medium for the a6 un-reserving.
+### A.11 Target-gate the D6/A6 AmigaOS handling [DONE]
+- The `(a6)` D6-write heuristic in `M68kSaveRules.unsavedWrites` is
+  target-gated: `AstChecker` skips it on non-Amiga targets, so `qemu68k` does
+  not warn on ordinary indirect calls through A6.
+- `a6` joins the allocatable address pool on every non-Amiga m68k target
+  (`M68kRegisterConvention.reservedRegisters` uses the same Amiga500/Amiga1200
+  name check as `AstChecker`'s `isAmiga`), where no OS calls reload it;
+  `M68kSaveRules` and the allocator tests enforce that it is saved on those
+  targets. It stays reserved on the Amiga targets because asmsub bodies may use
+  a6 for OS calls without the compiler knowing.
+- Tests: `TestM68kRegisterAllocator` ("a6 joins the address pool on qemu68k but
+  stays reserved on Amiga"), `TestInstructionSelectionOptimizations` ("a6 is
+  allocatable on qemu68k (A.11)"), `TestM68kSaveRules`.
+
+### A.12 Constant stack call arguments pushed as immediates [DONE]
+- **Done.** A stack argument whose source register is defined by a `LOAD`
+  immediate in the same chunk (and not used elsewhere in the subroutine) is
+  pushed directly: `move.w/l/b #imm,-(sp)` or `pea symbol`, and the staging
+  `LOAD` is suppressed. Only profitable cases are folded: byte immediates other
+  than zero, and word/long/pointer immediates outside the signed 8-bit range
+  where the load would use `moveq` (which is already smaller). Symbol addresses
+  of pointer/long arguments use `pea`, which is at least as small as the
+  staged form.
+- This uses the same dead-load suppression path as A.10 and is disabled when
+  the subroutine contains inline assembly that can read virtual registers.
+- Tests: `TestInstructionSelectionOptimizations` ("constant stack call arguments
+  are pushed as immediates", "small constant stack call arguments keep the
+  moveq form", "constant stack call argument keeps its load when the register
+  is used elsewhere").
+
+### A.13 Optimizer liveness/flag soundness audit after copy coalescing [DONE]
+- **Done (2026-12).** A sweep of every liveness, kill and flag check in
+  `AsmOptimizer` for the "dst == reg means overwritten" and flag-reader
+  assumptions that copy coalescing made dangerous (self-moves became common).
+  Eight holes found and fixed:
+  - `optimizeRedundantLea`: `(a0)+`/`-(a0)` postincrement/predecrement side
+    effects were invisible after parenthesised-operand stripping, so a second
+    `lea base,a0` after an unrolled block copy could be wrongly dropped.
+  - `provenDeadAfter` / `registerUnreadBeforeRedefinition`: return instructions
+    treated all data/FP registers as dead, although `m68kReturnRegisters` maps
+    multi-value returns onto d0/d1/... and fp0/fp1/... Both scans now use a
+    `RegCoverage` model: at `rts` a register counts as unread only once every
+    byte the dropped write changed has been overwritten by a later write
+    (required coverage is passed per call site: the dropped move's size for the
+    staging folds, WORD for the zero-extend writeback, FULL elsewhere).
+  - `registerUnreadBeforeRedefinition`: crossing a `bsr`/`jsr` is now only
+    allowed once the changed bytes are covered, because the callee may read the
+    register - ordinary callees preserve it, but asmsub/extsub contracts can
+    declare any hardware register as an argument slot (`@D2`, `@A2`, ...).
+  - `optimizeStagedAddCollapse`: any instruction with dst == reg counted as a
+    full redefinition; read-modify-writes (`not.l`, `swap`), partial writes and
+    1-operand ops now count as reads (redefinition requires a full, non-reading
+    long write).
+  - `optimizePeaForStackArgs`: Scc and `move sr,dN` lines between the removed
+    move and the push now abort the fold (they read the removed move's flags).
+  - `zeroExtendFlagDecision`: Scc flag readers misclassified as flag-opaque.
+  - `optimizeConstOperateFold`: `clr.w`/`clr.b` no longer count as a kill for a
+    full-long written value (only `clr.l` covers every byte).
+  - `optimizeMoveqWordForm`: neither a control transfer nor a label acts as a
+    safe scan boundary any more - on a taken path, and on the fall-through into
+    a labelled instruction, a longword read of the register before a full
+    rewrite would observe the `move.w #N` vs `moveq #N` upper-word difference.
+    The upper-word read check also covers size-less 32-bit ops (`exg`, `swap`,
+    `btst`) and `.s`-suffixed FPU ops (which read all 32 bits), not just
+    `.l`-suffixed instructions. Exception: a `bsr`/`jsr` in the scan is safe
+    for d0/d1, the caller-saved integer argument registers - the callee reads
+    the argument at its declared width (the setup move's width) and nothing
+    else can read the pre-call upper word. (Tail calls lose this: the earlier
+    `bsr L / rts` -> `bra L` conversion is indistinguishable from a local
+    branch, so `bra` stays unsafe.) This hole was live in the
+    corpus: blitcop/gfxdemo rewrote `move.w #65535,d2` to `moveq #-1,d2`
+    across a `bsr`.
+- Measured cost on the full amiga example corpus: a500 +428 bytes, a1200
+  +416 bytes (-4/-5 asm lines; the stricter rts/call rules block the moveq-word
+  rewrites at block boundaries while the coverage rule unlocks folds the old
+  mention-based scan rejected).
+- Known conservative leftovers: the moveq-word scan rejects rewrites whose
+  block ends at a label or control transfer even when every successor fully
+  rewrites the register first (a branch-aware walk could recover those);
+  `movem.l (sp)+,dN` pops are not recognised as full non-reading writes by the
+  coverage helpers; `flagsDeadAfter` still assumes calls clobber the CCR for
+  the legacy peepholes (staged-add collapse/pair, pea folding) - deliberate:
+  flags are undefined across calls in the m68k ABI, compiler-emitted callees
+  never read incoming flags, and requiring calls to be flag barriers would
+  disable the pea fold entirely (every push is followed by its call). Only the
+  self-move scan uses the stricter `flagsDeadForSelfMoveAfter` variant. Both
+  leftovers are missed-optimization only.
+- Tests: the "optimizer regression audit" block at the end of
+  `TestInstructionSelectionOptimizations`, plus the coverage tests next to the
+  zero-extend and pea sections.
 
 ## Decisions (won't do)
 

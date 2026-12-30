@@ -9,6 +9,8 @@ import prog8.code.target.*
 import prog8.compiler.builtinFunctionReturnTypes
 import prog8.compiler.isLinkLibraryFile
 import prog8.compiler.linkLibraryArgument
+import prog8.intermediate.IRParseException
+import prog8.intermediate.parseIRCodeLine
 import java.io.CharConversionException
 import java.io.File
 import kotlin.io.path.Path
@@ -58,6 +60,9 @@ internal class AstChecker(private val program: Program,
         if(functionName in setOf("peekq", "pokeq", "pushq", "popq") || (functionName in setOf("lsb", "lsw", "msb", "msw") && args.any { it.inferType(program).isQuad }))
             checkQuadSupported(DataType.QUAD, position)
     }
+    private fun arrayByteLimit(decl: VarDecl): Int =
+        if(decl.type==VarDeclType.MEMORY && options.compTarget.cpu.is6502 && decl.datatype.sub?.isNumericOrBool==true) 65535
+        else options.compTarget.ARRAY_SIZE_LIMIT.toInt()
 
     override fun visit(program: Program) {
         require(program === this.program)
@@ -217,7 +222,7 @@ internal class AstChecker(private val program: Program,
         else if(actualReturnCount>expectedReturnValues.size) {
             errors.err("too many return values for the subroutine: expected ${expectedReturnValues.size} got $actualReturnCount", returnStmt.position)
         }
-        for((expectedDt, actual) in expectedReturnValues.zip(returnStmt.values)) {
+        for([expectedDt, actual] in expectedReturnValues.zip(returnStmt.values)) {
             val valueDt = actual.inferType(program)
             if(valueDt.isKnown) {
                 val valueDataType = valueDt.getOrUndef()
@@ -761,7 +766,7 @@ internal class AstChecker(private val program: Program,
             val unsaved = M68kSaveRules.unsavedWrites(body, returns, isAmiga)
             if(unsaved.isNotEmpty())
                 errors.warn("'${subroutine.name}' changes ${unsaved.map { it.uppercase() }.sorted().joinToString(", ")} without saving it: " +
-                    "m68k subroutines must save and restore every D2-D7, A2-A5 and FP2-FP7 register they change (an OS call through A6 also changes D6)",
+                    "m68k subroutines must save and restore every D2-D7, A2-A5${if (isAmiga) "" else ", A6"} and FP2-FP7 register they change${if (isAmiga) " (an OS call through A6 also changes D6)" else ""}",
                     subroutine.position)
         }
 
@@ -909,7 +914,7 @@ internal class AstChecker(private val program: Program,
                 errors.err("structs can only be passed via a pointer", p.position)
         }
 
-        for((index, r) in subroutine.returntypes.withIndex()) {
+        for([index, r] in subroutine.returntypes.withIndex()) {
             if(r.isPointer && r.subType==null && r.subTypeFromAntlr!=null)
                 err("return type #${index+1}: cannot find struct type ${r.subTypeFromAntlr?.joinToString(".")}")
 
@@ -918,6 +923,43 @@ internal class AstChecker(private val program: Program,
 
             if(r.isPointer && r.sub==BaseDataType.STR)
                 err("^^str is not a valid return type, use ^^ubyte?")
+        }
+
+        if(!subroutine.isAsmSubroutine)
+            checkReturnValueRegisterBudget(subroutine)
+    }
+
+    private fun checkReturnValueRegisterBudget(subroutine: Subroutine) {
+        val types = subroutine.returntypes
+        if(types.isEmpty()) return
+        if(types.size > 16) {
+            errors.err("cannot have more than 16 return values", subroutine.position)
+            return
+        }
+        if(options.compTarget.cpu.is6502) {
+            if(types.size > 1 && types.count { it.isFloat } > 1)
+                errors.err("can only have a single float value in a multi-value result on 6502 targets", subroutine.position)
+            if(types.size > 1) {
+                var available = 16
+                if(types.first().isLong)
+                    available -= 2
+                for([index, type] in types.drop(1).withIndex()) {
+                    if(type.isFloat) continue
+                    val cost = if(type.isLong) 2 else 1
+                    if(cost > available) {
+                        errors.err("too many return values for the 6502 target: return value #${index+2} of type $type does not fit in the available return registers", subroutine.position)
+                        break
+                    }
+                    available -= cost
+                }
+            }
+        } else {
+            val dataCount = types.count { !it.isFloat && (it.isNumericOrBool || it.isPointer) }
+            val floatCount = types.count { it.isFloat }
+            if(dataCount > 8)
+                errors.err("cannot have more than 8 non-float return values on this target (got $dataCount)", subroutine.position)
+            if(floatCount > 8)
+                errors.err("cannot have more than 8 float return values on this target (got $floatCount)", subroutine.position)
         }
     }
 
@@ -935,11 +977,10 @@ internal class AstChecker(private val program: Program,
         val iterations = repeatLoop.iterations?.constValue(program)
         if (iterations != null) {
             require(floor(iterations.number)==iterations.number)
-            if (iterations.number < 0)
-                errors.err("repeat count can't be negative", iterations.position)
-            else if (iterations.number.toInt() > 65536)
-                if(!longCountersAreFast)
-                    errors.warn("repeat using a long counter could be very slow", iterations.position)
+            if (iterations.number < 0.0)
+                errors.err("repeat count cannot be negative", iterations.position)
+            else if (iterations.number > 65536.0 && !longCountersAreFast)
+                errors.warn("repeat using a long counter could be very slow", iterations.position)
         }
         
         if(repeatLoop.iterations?.inferType(program)?.isLong==true) {
@@ -1051,8 +1092,8 @@ internal class AstChecker(private val program: Program,
                 if (fcallTarget.returntypes.size != targets.size) {
                     return numberOfReturnValuesError(targets.size, fcallTarget.returntypes, fcall.position)
                 }
-                fcallTarget.returntypes.zip(targets).withIndex().forEach { (_, p) ->
-                    val (returnType, target) = p
+                fcallTarget.returntypes.zip(targets).withIndex().forEach { [_, p] ->
+                    val [returnType, target] = p
                     val targetDt = target.inferType(program).getOrUndef()
                     if (!target.void)
                         checkAssignmentCompatible(targetDt, returnType, fcall as Expression, target.position)
@@ -1064,8 +1105,8 @@ internal class AstChecker(private val program: Program,
                 if (fcallTarget.returntypes.size != targets.size) {
                     return numberOfReturnValuesError(targets.size, fcallTarget.returntypes, fcall.position)
                 }
-                fcallTarget.returntypes.zip(targets).withIndex().forEach { (_, p) ->
-                    val (returnType, target) = p
+                fcallTarget.returntypes.zip(targets).withIndex().forEach { [_, p] ->
+                    val [returnType, target] = p
                     val targetDt = target.inferType(program).getOrUndef()
                     if (!target.void)
                         checkAssignmentCompatible(targetDt, returnType, fcall as Expression, target.position)
@@ -1149,6 +1190,22 @@ internal class AstChecker(private val program: Program,
             else
                 checkRomTarget(assignTarget)
         }
+    }
+
+    override fun visit(swap: Swap) {
+        super.visit(swap)
+        val left = swap.t1.inferType(program)
+        val right = swap.t2.inferType(program)
+        if(!left.isKnown || !right.isKnown)
+            return
+        val leftDt = left.getOrUndef()
+        val rightDt = right.getOrUndef()
+        if(leftDt.isString || rightDt.isString)
+            errors.err("cannot swap string values", swap.position)
+        else if(leftDt != rightDt)
+            errors.err("swap operands must have the same type, got $leftDt and $rightDt", swap.position)
+        else if(!(leftDt.isNumericOrBool || leftDt.isPointer || leftDt.isStructInstance))
+            errors.err("cannot swap values of type $leftDt", swap.position)
     }
 
     override fun visit(addressOf: AddressOf) {
@@ -1312,10 +1369,21 @@ internal class AstChecker(private val program: Program,
                                 super.visit(decl)
                                 return
                             }
+                            if (decl.datatype.isFloat || decl.datatype.isFloatArray) {
+                                var expr: Expression = decl.value!!
+                                while (expr is TypecastExpression) expr = expr.expression
+                                if (expr is AddressOf || expr is MemorySlabRef)
+                                    valueerr("a float variable cannot be initialized with an address")
+                            }
                         }
                     }
                     is MemorySlabRef -> {
                         // memory() as an initializer is okay, it will end up being a constant address in the end
+                    }
+                    is AddressOf -> {
+                        if (decl.datatype.isFloat || decl.datatype.isFloatArray) {
+                            valueerr("a float variable cannot be initialized with an address")
+                        }
                     }
                     is IFunctionCall -> {
                         if (decl.type == VarDeclType.CONST) {
@@ -1338,7 +1406,7 @@ internal class AstChecker(private val program: Program,
                 if(arraysize!=null) {
                     val arraySize = arraysize.constIndex() ?: 1
                     val dt = decl.datatype
-                    val byteLimit = options.compTarget.ARRAY_SIZE_LIMIT.toInt()
+                    val byteLimit = arrayByteLimit(decl)
                     val wordLimit = byteLimit / 2
                     val longLimit = byteLimit / 4
                     val floatLimit = byteLimit / options.compTarget.FLOAT_MEM_SIZE.toInt()
@@ -1409,6 +1477,8 @@ internal class AstChecker(private val program: Program,
                             else if (!iDt.isAssignableTo(decl.datatype))
                                 valueerr(incompatibleTypeError(iDt, decl.datatype))
                         }
+                        else if(decl.datatype.isUnsignedWord && options.compTarget.POINTER_MEM_SIZE>2u && (iDt.getOrUndef().isPassByRef || iDt.getOrUndef().isPointer))
+                            valueerr("cannot assign ${iDt.getOrUndef()} to uword on a 32-bit-pointer target; use an explicit typecast")
                         else
                             valueerr(incompatibleTypeError(iDt, decl.datatype))
                     }
@@ -1477,7 +1547,7 @@ internal class AstChecker(private val program: Program,
                             err("2D array dimensions must be positive")
                     }
                 }
-                val byteLimit = options.compTarget.ARRAY_SIZE_LIMIT.toInt()
+                val byteLimit = arrayByteLimit(decl)
                 val wordLimit = byteLimit / 2
                 val longLimit = byteLimit / 4
                 val floatLimit = byteLimit / options.compTarget.FLOAT_MEM_SIZE.toInt()
@@ -2143,14 +2213,19 @@ internal class AstChecker(private val program: Program,
         if(!rightDt.isNumeric && !rightDt.isString && !rightDt.isBool && !rightDt.isPointer)
             errors.err("invalid right operand type", expr.right.position)
         if(leftDt!=rightDt) {
+            val pointerVsUwordComparison = expr.operator in ComparisonOperators && options.compTarget.POINTER_MEM_SIZE > 2u
             if(leftDt.isPointer) {
                 if(!rightDt.isUnsignedWord && !rightDt.isLong && !rightDt.isPointer && rightDt != options.compTarget.pointerType) {
                     errors.err("pointer arithmetic requires unsigned word or long operand", expr.right.position)
+                } else if(pointerVsUwordComparison && rightDt.isUnsignedWord) {
+                    errors.err("cannot compare $leftDt with uword on a 32-bit-pointer target; use an explicit typecast", expr.position)
                 }
             }
             else if(rightDt.isPointer) {
                 if(!leftDt.isUnsignedWord && !leftDt.isLong && !leftDt.isPointer && leftDt != options.compTarget.pointerType) {
                     errors.err("pointer arithmetic requires unsigned word or long operand", expr.left.position)
+                } else if(pointerVsUwordComparison && leftDt.isUnsignedWord) {
+                    errors.err("cannot compare uword with $rightDt on a 32-bit-pointer target; use an explicit typecast", expr.position)
                 }
             }
             else if(leftDt.isString && rightDt.isInteger && expr.operator=="*") {
@@ -2618,19 +2693,21 @@ internal class AstChecker(private val program: Program,
                 }
             }
 
-            if(target.returntypes.size>1) {
-                // Multiple float return values are not supported on 6502 targets because the ROM
-                // float routines use FAC1/FAC2 as operand registers which would clobber earlier return values.
-                // The virtual and m68k targets use the m68k-style hardware-register calling convention
-                // (FP0-FP7), so they have no such limitation.
-                if(options.compTarget.cpu.is6502) {
-                    if(target.returntypes.count { it.isFloat }>1) {
-                        errors.err("can only have a single float value in a multi-value result on 6502 targets", target.position)
+            if(target.isAsmSubroutine) {
+                if(target.returntypes.size>1) {
+                    // Multiple float return values are not supported on 6502 targets because the ROM
+                    // float routines use FAC1/FAC2 as operand registers which would clobber earlier return values.
+                    // The virtual and m68k targets use the m68k-style hardware-register calling convention
+                    // (FP0-FP7), so they have no such limitation.
+                    if(options.compTarget.cpu.is6502) {
+                        if(target.returntypes.count { it.isFloat }>1) {
+                            errors.err("can only have a single float value in a multi-value result on 6502 targets", target.position)
+                        }
                     }
                 }
-            }
-            if(target.returntypes.size>16) {
-                errors.err("cannot have more than 16 return values", target.position)
+                if(target.returntypes.size>16) {
+                    errors.err("cannot have more than 16 return values", target.position)
+                }
             }
             if(!target.isAsmSubroutine && target.returntypes.size>3 && !target.definingModule.isLibrary) {
                 errors.info("a large number of return values incurs a substantial value copying overhead", target.position)
@@ -2758,8 +2835,11 @@ internal class AstChecker(private val program: Program,
             val arrayVarDt = arrayIndexedExpression.plainarrayvar?.inferType(program)
             if (arrayVarDt!=null && !arrayVarDt.isPointer) {
                 if (options.compTarget.cpu.is6502) {
-                    if (!(dtxNum issimpletype BaseDataType.UBYTE) && !(dtxNum issimpletype BaseDataType.BYTE))
-                        errors.err("array indexing is limited to byte size 0..255", arrayIndexedExpression.position)
+                    if (!(dtxNum issimpletype BaseDataType.UBYTE) && !(dtxNum issimpletype BaseDataType.BYTE)) {
+                        val isMemoryRegion = (target as? VarDecl)?.let { it.type == VarDeclType.MEMORY } == true
+                        if (!isMemoryRegion)
+                            errors.err("array indexing is limited to byte size 0..255", arrayIndexedExpression.position)
+                    }
                 } else if (!(dtxNum.isUnsignedWord || dtxNum.isBytes || dtxNum.isWords)) {
                     errors.err("array indexing on the 68000 requires an unsigned word index", arrayIndexedExpression.position)
                 }
@@ -2776,7 +2856,7 @@ internal class AstChecker(private val program: Program,
         else if(!conditionDt.isInteger)
             errors.err("when condition must be an integer value", whenStmt.position)
         val tally = mutableSetOf<Int>()
-        for((choices, choiceNode) in whenStmt.choiceValues(program)) {
+        for([choices, choiceNode] in whenStmt.choiceValues(program)) {
             if(choices!=null) {
                 for (c in choices) {
                     if(c in tally)
@@ -2801,7 +2881,7 @@ internal class AstChecker(private val program: Program,
         if(whenChoice.values!=null) {
             val conditionType = whenStmt.condition.inferType(program)
             val constvalues = whenChoice.values!!.map { it.constValue(program) to it.position }
-            for((constvalue, pos) in constvalues) {
+            for([constvalue, pos] in constvalues) {
                 when {
                     constvalue == null -> errors.err("choice values must be constant numbers", pos)
                     !constvalue.type.isIntegerOrBool -> errors.err("choice value must be a byte or word", pos)
@@ -3017,10 +3097,24 @@ internal class AstChecker(private val program: Program,
         if(inlineAssembly.isIR) {
             if(options.compTarget.name != VMTarget.NAME && !options.compTarget.cpu.isLlvm)
                 errors.err("%asm containing IR code cannot be translated to 6502 assembly", inlineAssembly.position)
+            else
+                checkInlineIrCode(inlineAssembly)
         } else if(options.compTarget.cpu.isLlvm) {
             errors.err("%asm with native assembly code can't be used on the llvm targets, use %ir instead", inlineAssembly.position)
         } else if(options.compTarget.name == VMTarget.NAME && !inlineAssembly.definingBlock.isInLibrary) {
             errors.err("%asm blocks with native assembly code cannot be executed by the virtual machine, use %ir {{ ... }} instead", inlineAssembly.position)
+        }
+    }
+
+    // The IR text of a %ir block is only parsed during code generation, where an IRParseException
+    // would escape as an internal error, so validate it here with the block's source position.
+    private fun checkInlineIrCode(inlineAssembly: InlineAssembly) {
+        inlineAssembly.assembly.lineSequence().filter { it.isNotBlank() }.forEach { line ->
+            try {
+                parseIRCodeLine(line.trim())
+            } catch (ex: IRParseException) {
+                errors.err("invalid IR code in %ir block: ${ex.message}", inlineAssembly.position)
+            }
         }
     }
 
@@ -3241,8 +3335,12 @@ internal class AstChecker(private val program: Program,
                         return err("invalid float array size, must be 1-$maxLength")
 
                     // check if the floating point values are all within range
-                    val doubles = value.value.map { it.constValue(program)?.number!! }.toDoubleArray()
-                    return !doubles.any { it < options.compTarget.FLOAT_MAX_NEGATIVE || it > options.compTarget.FLOAT_MAX_POSITIVE } || err("floating point value overflow")
+                    val constDoubles = value.value.map { it.constValue(program)?.number }
+                    if (constDoubles.any { it == null })
+                        return err("float array initializers must contain only constant numeric values")
+                    return !constDoubles.filterNotNull().toDoubleArray()
+                        .any { it < options.compTarget.FLOAT_MAX_NEGATIVE || it > options.compTarget.FLOAT_MAX_POSITIVE }
+                        || err("floating point value overflow")
                 }
                 return err("invalid float array initialization value ${value.type}, expected $targetDt")
             }
@@ -3436,9 +3534,11 @@ internal class AstChecker(private val program: Program,
             errors.err("cannot assign word to byte, maybe use msb() or lsb()", position)
         else if(sourceDatatype.isFloat && targetDatatype.isInteger)
             errors.err("cannot assign float to ${targetDatatype}; possible loss of precision. Suggestion: round the value or revert to integer arithmetic", position)
-        else if(targetDatatype.isUnsignedWord && (sourceDatatype.isPassByRef || sourceDatatype.isPointer)) {
+        else if(targetDatatype.isUnsignedWord && options.compTarget.POINTER_MEM_SIZE == 2u && (sourceDatatype.isPassByRef || sourceDatatype.isPointer)) {
             // this is allowed: a pass-by-reference or pointer datatype into an uword (untyped pointer value).
         }
+        else if(targetDatatype.isUnsignedWord && options.compTarget.POINTER_MEM_SIZE > 2u && (sourceDatatype.isPassByRef || sourceDatatype.isPointer))
+            errors.err("cannot assign $sourceDatatype to uword on a 32-bit-pointer target; use an explicit typecast", position)
         else if(targetDatatype.isLong && options.compTarget.POINTER_MEM_SIZE > 2u && (sourceDatatype.isPassByRef || sourceDatatype.isPointer)) {
             // this is allowed: a pass-by-reference or pointer datatype into a long (untyped pointer value) on 32-bit targets.
         }
@@ -3535,12 +3635,15 @@ internal class AstChecker(private val program: Program,
                 } else if (flattenedArgs.size != expectedFlattenedElements) {
                     invalidNumberOfArgsError(errors, initializer.position, flattenedArgs.size, List(expectedFlattenedElements) { "field_value" }, true)
                 } else {
-                    struct.fields.zip(args).forEachIndexed { index, (field, arg) ->
+                    struct.fields.zip(args).forEachIndexed { index, [field, arg] ->
                         val expectedDt = field.type
                         val argDt = arg.inferType(program)
                         val addressForAddressField = argDt.isPointer && expectedDt == options.compTarget.pointerType
                         if (argDt isNotAssignableTo expectedDt && !addressForAddressField) {
                             errors.err("value #${index + 1} has incompatible type $argDt for field '${field.name}' (expected $expectedDt)", arg.position)
+                        }
+                        if (expectedDt.isFloat && arg.constValue(program) == null) {
+                            errors.err("value #${index + 1} for float field '${field.name}' must be a constant numeric value, not an address", arg.position)
                         }
                     }
                 }

@@ -840,11 +840,11 @@ mul_word_10	.proc
 		rol  P8ZP_SCRATCH_W1+1
 		clc
 		adc  P8ZP_SCRATCH_W2
-		sta  P8ZP_SCRATCH_W1
+		tay
 		lda  P8ZP_SCRATCH_W1+1
 		adc  P8ZP_SCRATCH_W2+1
 		sta  P8ZP_SCRATCH_W1+1
-		lda  P8ZP_SCRATCH_W1
+		tya
 		asl  a
 		rol  P8ZP_SCRATCH_W1+1
 		ldy  P8ZP_SCRATCH_W1+1
@@ -887,11 +887,11 @@ mul_word_12	.proc
 		rol  P8ZP_SCRATCH_W1+1
 		clc
 		adc  P8ZP_SCRATCH_W2
-		sta  P8ZP_SCRATCH_W1
+		tay
 		lda  P8ZP_SCRATCH_W1+1
 		adc  P8ZP_SCRATCH_W2+1
 		sta  P8ZP_SCRATCH_W1+1
-		lda  P8ZP_SCRATCH_W1
+		tya
 		asl  a
 		rol  P8ZP_SCRATCH_W1+1
 		asl  a
@@ -927,7 +927,15 @@ mul_byte_14	.proc
 		rts
 		.pend
 
-; mul_word_14 is skipped (too much code)
+mul_word_14	.proc
+		; AY = AY * 7 * 2  (shares the unrolled sequence of mul_word_7)
+		jsr  mul_word_7
+		sty  P8ZP_SCRATCH_REG
+		asl  a
+		rol  P8ZP_SCRATCH_REG
+		ldy  P8ZP_SCRATCH_REG
+		rts
+		.pend
 
 mul_byte_15	.proc
 		; A=A*16 - A
@@ -1011,11 +1019,11 @@ mul_word_25	.proc
 		rol  P8ZP_SCRATCH_W1+1
 		clc
 		adc  P8ZP_SCRATCH_W2
-		sta  P8ZP_SCRATCH_W1
+		tay
 		lda  P8ZP_SCRATCH_W1+1
 		adc  P8ZP_SCRATCH_W2+1
 		sta  P8ZP_SCRATCH_W1+1
-		lda  P8ZP_SCRATCH_W1
+		tya
 		asl  a
 		rol  P8ZP_SCRATCH_W1+1
 		asl  a
@@ -1092,6 +1100,742 @@ mul_word_100	.proc
 
 
 ; ----------- end optimized multiplications -----------
+
+; ----------- optimized divisions (in-place A (byte)) ---------
+; Unsigned byte division by a constant: A = A / N, quotient in A, temp in P8ZP_SCRATCH_REG.
+; The sequences are the verified ones from Omegamatrix,
+; https://forums.nesdev.org/viewtopic.php?t=11336 (updated versions included).
+; They are constant time, use no X or Y, and only clobber A and the temp byte.
+
+div_byte_3	.proc
+		; A = A / 3
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  #21
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_5	.proc
+		; A = A / 5
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  #13
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_6	.proc
+		; A = A / 6
+		lsr  a
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_7	.proc
+		; A = A / 7
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_9	.proc
+		; A = A / 9
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_10	.proc
+		; A = A / 10
+		lsr  a
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_11	.proc
+		; A = A / 11
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_12	.proc
+		; A = A / 12
+		lsr  a
+		lsr  a
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_13	.proc
+		; A = A / 13
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		clc
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_14	.proc
+		; A = A / 14
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_15	.proc
+		; A = A / 15
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  #4
+		lsr  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_17	.proc
+		; A = A / 17
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  #0
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_18	.proc
+		; A = A / 18
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_19	.proc
+		; A = A / 19
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_20	.proc
+		; A = A / 20
+		lsr  a
+		lsr  a
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_21	.proc
+		; A = A / 21
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_22	.proc
+		; A = A / 22
+		lsr  a
+		cmp  #33
+		adc  #0
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_23	.proc
+		; A = A / 23
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_24	.proc
+		; A = A / 24
+		lsr  a
+		lsr  a
+		lsr  a
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_25	.proc
+		; A = A / 25
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_26	.proc
+		; A = A / 26
+		lsr  a
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_27	.proc
+		; A = A / 27
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_28	.proc
+		; A = A / 28
+		lsr  a
+		lsr  a
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  #2
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_29	.proc
+		; A = A / 29
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_30	.proc
+		; A = A / 30
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		sec
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_31	.proc
+		; A = A / 31
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_40	.proc
+		; A = A / 40
+		lsr  a
+		sta  P8ZP_SCRATCH_REG
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		adc  P8ZP_SCRATCH_REG
+		ror  a
+		lsr  a
+		lsr  a
+		lsr  a
+		lsr  a
+		rts
+		.pend
+
+div_byte_60	.proc
+		; A = A / 60  (60 = 30*2, so reuse div_byte_30 and shift once)
+		jsr  div_byte_30
+		lsr  a
+		rts
+		.pend
+
+; ----------- end optimized divisions -----------
+
+; ----------- optimized remainders (in-place A (byte)) ---------
+; Unsigned byte remainder by a constant: A = A % N. Uses div_byte_N for the quotient
+; and mul_byte_N for N*quotient, then A = A - N*quotient. Only for divisors that have
+; both routines.
+
+mod_byte_3	.proc
+		; A = A % 3
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_3
+		jsr  mul_byte_3
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_5	.proc
+		; A = A % 5
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_5
+		jsr  mul_byte_5
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_6	.proc
+		; A = A % 6
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_6
+		jsr  mul_byte_6
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_7	.proc
+		; A = A % 7
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_7
+		jsr  mul_byte_7
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_9	.proc
+		; A = A % 9
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_9
+		jsr  mul_byte_9
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_10	.proc
+		; A = A % 10
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_10
+		jsr  mul_byte_10
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_11	.proc
+		; A = A % 11
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_11
+		jsr  mul_byte_11
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_12	.proc
+		; A = A % 12
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_12
+		jsr  mul_byte_12
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_13	.proc
+		; A = A % 13
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_13
+		jsr  mul_byte_13
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_14	.proc
+		; A = A % 14
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_14
+		jsr  mul_byte_14
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_15	.proc
+		; A = A % 15
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_15
+		jsr  mul_byte_15
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_20	.proc
+		; A = A % 20
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_20
+		jsr  mul_byte_20
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_25	.proc
+		; A = A % 25
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_25
+		jsr  mul_byte_25
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_24	.proc
+		; A = A % 24  (no mul_byte_24 exists, so the multiplication is inlined here)
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_24
+		sta  P8ZP_SCRATCH_REG
+		asl  a
+		clc
+		adc  P8ZP_SCRATCH_REG
+		asl  a
+		asl  a
+		asl  a
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_40	.proc
+		; A = A % 40  (no mul_byte_40 exists, so the multiplication is inlined here)
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_40
+		sta  P8ZP_SCRATCH_REG
+		asl  a
+		asl  a
+		clc
+		adc  P8ZP_SCRATCH_REG
+		asl  a
+		asl  a
+		asl  a
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_30	.proc
+		; A = A % 30  (tailored: no mul_byte_30, the multiplication is inlined here)
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_30
+		sta  P8ZP_SCRATCH_REG
+		asl  a
+		asl  a
+		asl  a
+		asl  a
+		sec
+		sbc  P8ZP_SCRATCH_REG
+		asl  a
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+mod_byte_60	.proc
+		; A = A % 60  (tailored: no mul_byte_60, the multiplication is inlined here)
+		sta  P8ZP_SCRATCH_B1
+		jsr  div_byte_60
+		sta  P8ZP_SCRATCH_REG
+		asl  a
+		asl  a
+		asl  a
+		asl  a
+		sec
+		sbc  P8ZP_SCRATCH_REG
+		asl  a
+		asl  a
+		eor  #$ff
+		sec
+		adc  P8ZP_SCRATCH_B1
+		rts
+		.pend
+
+; ----------- end optimized remainders -----------
 
 
 ; support for bit shifting that is too large to be unrolled:

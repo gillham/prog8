@@ -1,8 +1,10 @@
 package prog8tests.codegeneration
 
 import io.kotest.core.spec.style.FunSpec
+import io.kotest.matchers.collections.shouldContain
 import io.kotest.matchers.ints.shouldBeGreaterThan
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.shouldNotBe
 import prog8.code.target.C64Target
 import prog8.code.target.Cx16Target
 import prog8tests.helpers.assumeDirectory
@@ -10,6 +12,7 @@ import prog8tests.helpers.compileFile
 import prog8tests.helpers.compileText
 import prog8tests.helpers.simulate
 import prog8tests.helpers.workingDir
+import prog8tests.helpers.*
 import java.nio.file.Files
 import kotlin.io.path.readText
 
@@ -45,7 +48,7 @@ class TestNewCodegenBugs : FunSpec({
         val lines = asm.lines().map { it.trim() }
         // each ADDIM emits MOVFM + FADD + MOVMF, each SUBIM emits push/pop + FSUBT + MOVMF
         fun sequenceAfter(marker: String, window: Int, instruction: String): Boolean =
-            lines.withIndex().any { (i, line) ->
+            lines.withIndex().any { [i, line] ->
                 line.contains(marker) && lines.drop(i + 1).take(window).any { it == instruction }
             }
         sequenceAfter("; addim.f", 10, "jsr  floats.FADD") shouldBe true
@@ -644,5 +647,310 @@ class TestNewCodegenBugs : FunSpec({
                 listOf(37, 1, 0, 1, 200, 1).forEachIndexed { i, value -> machine.assertMemory(0x340 + i, value) }
             }
         }
+    }
+
+    test("newcodegen BSS places @dirty in cleared BSS and groups unaligned vars before aligned ones") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+
+            main {
+                ubyte[16] @align64 aligned_buf
+                ubyte[10] @alignword word_buf
+                ubyte[5] plain_buf
+                long[4] @nozp @shared larr
+                long[4] @nozp @shared marr
+
+                &uword out_dloc = $0350
+                &uword out_larr_addr = $0352
+                &uword out_marr_addr = $0354
+                &uword out_adloc_addr = $0356
+                &ubyte out_done = $0358
+
+                sub start() {
+                    uword @dirty @nozp @shared adloc
+                    out_dloc = adloc
+                    out_adloc_addr = &adloc
+                    larr[3] = $12345678
+                    marr[3] = $23456789
+                    plain_buf[0] = 1
+                    aligned_buf[0] = plain_buf[0]
+                    word_buf[0] = aligned_buf[0]
+                    out_larr_addr = &larr
+                    out_marr_addr = &marr
+                    out_done = word_buf[0]
+                }
+            }
+        """.trimIndent()
+
+        for (optimize in listOf(false, true)) {
+            val result = compileText(C64Target(), optimize, src, outputDir, newCodegen = true, writeAssembly = true, assemble = false)!!
+            val asm = result.compilationOptions.outputDir.resolve("${result.compilerAst.name}.asm").toFile().readText()
+            val lines = asm.lines().map { it.substringBefore(';').trim() }
+
+            val blocks = mutableListOf<Pair<String, MutableList<String>>>()
+            var current: MutableList<String>? = null
+            for (line in lines) {
+                when {
+                    line.startsWith(".section ") -> {
+                        val body = mutableListOf<String>()
+                        blocks.add(line.removePrefix(".section ").trim() to body)
+                        current = body
+                    }
+                    line.startsWith(".send ") -> current = null
+                    current != null -> current.add(line)
+                }
+            }
+
+            val noClearLines = blocks.filter { it.first == "BSS_NOCLEAR" }.flatMap { it.second }
+            noClearLines.any { it.contains("p8v_adloc") } shouldBe false
+            noClearLines.any { it.startsWith("p8_regfile:") } shouldBe true
+
+            val body = blocks.first { it.first == "BSS" && it.second.any { l -> l.contains("p8b_main.p8v_larr") } }.second
+            val adlocIdx = body.indexOfFirst { it.startsWith("p8b_main.p8s_start.p8v_adloc ") }
+            val larrIdx = body.indexOfFirst { it.startsWith("p8b_main.p8v_larr ") }
+            val marrIdx = body.indexOfFirst { it.startsWith("p8b_main.p8v_marr ") }
+            val plainIdx = body.indexOfFirst { it.startsWith("p8b_main.p8v_plain_buf ") }
+            val wordIdx = body.indexOfFirst { it.startsWith("p8b_main.p8v_word_buf ") }
+            val alignedIdx = body.indexOfFirst { it.startsWith("p8b_main.p8v_aligned_buf ") }
+
+            (listOf(adlocIdx, larrIdx, marrIdx, plainIdx, wordIdx, alignedIdx).all { it >= 0 }) shouldBe true
+            body[adlocIdx] shouldBe "p8b_main.p8s_start.p8v_adloc  .word  ?"
+            body[larrIdx] shouldBe "p8b_main.p8v_larr  .fill  16"
+            body[marrIdx] shouldBe "p8b_main.p8v_marr  .fill  16"
+            marrIdx shouldBe larrIdx + 1
+
+            // Unaligned variables (declared after the aligned arrays in source) come first;
+            // aligned variables follow sorted ascending by alignment.
+            (plainIdx < wordIdx && plainIdx < alignedIdx && wordIdx < alignedIdx) shouldBe true
+            body[wordIdx - 1] shouldBe ".align  2"
+            body[alignedIdx - 1] shouldBe ".align  ${'$'}40"
+        }
+    }
+
+    test("block-level scalar initializers are full-width runtime stores, never 3-byte .long") {
+        // On 6502 the numeric initializer of a block-level variable is re-applied at every program
+        // start (variables.rst, technical.rst), so it is code in run_global_inits, not inline data;
+        // the split must still cover every byte of the variable.
+        val src = $$"""
+            %option no_sysinit
+            main {
+                long @shared @nozp l = $12345678
+                byte @shared @nozp sb = -5
+                word @shared @nozp sw = -1234
+                ubyte @shared @nozp ub = 200
+                uword @shared @nozp uw = 60000
+                sub start() {
+                    ub = (sb as ubyte) + (sw as ubyte) + (l as ubyte) + (uw as ubyte)
+                }
+            }
+        """.trimIndent()
+        val compileResult = compileText(C64Target(), false, src, outputDir, newCodegen = true, writeAssembly = true)!!
+        val asm = compileResult.compilationOptions.outputDir.resolve(compileResult.compilerAst.name + ".asm").readText()
+        val lines = asm.lines().map { it.trim() }
+
+        val begin = lines.indexOfFirst { it == "run_global_inits:" }
+        begin shouldBeGreaterThan -1
+        val init = lines.drop(begin + 1).takeWhile { it != "rts" }
+        // -5 -> $fb, -1234 -> $fb2e, 60000 -> $ea60, $12345678 -> bytes 78 56 34 12
+        listOf("lda  #251", "lda  #<64302", "lda  #>64302", "lda  #200", "lda  #<60000", "lda  #>60000",
+               "lda  #<22136", "lda  #>22136", "lda  #52", "lda  #18").forEach { init shouldContain it }
+        init.count { it.startsWith("sta") } shouldBe 10
+        // the variables themselves are reserved at full width in bss
+        lines.any { it.startsWith("p8b_main.p8v_l") && it.contains(".dint  ?") } shouldBe true
+        lines.any { it.startsWith("p8b_main.p8v_uw") && it.contains(".word  ?") } shouldBe true
+        // .long is only 3 bytes in 64tass and must never be used for these
+        lines.none { it.split(Regex("\\s+")).contains(".long") } shouldBe true
+    }
+
+    test("an asmsub declared before the subroutines does not block the global initializer chain") {
+        // linkChunks used to reject a block whose first child is an asmsub, which aborted the whole
+        // compilation as soon as global initializers existed
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            %address $1000
+            main {
+                inline asmsub plus1(ubyte arg @A) -> ubyte @A {
+                    %asm {{
+                        clc
+                        adc #1
+                    }}
+                }
+                ubyte @shared constant = 5
+                uword @shared src1 = $1234
+                uword @shared derived = &src1
+                &ubyte outp = $3000
+                sub start() {
+                    outp = plus1(constant)
+                }
+            }
+        """.trimIndent()
+        val compileResult = compileText(C64Target(), true, src, outputDir, newCodegen = true, writeAssembly = true, assemble = false)
+        compileResult shouldNotBe null
+        val asm = compileResult!!.compilationOptions.outputDir.resolve(compileResult.compilerAst.name + ".asm").readText()
+        val init = asm.lines().map { it.trim() }
+        val begin = init.indexOfFirst { it == "run_global_inits:" }
+        begin shouldBeGreaterThan -1
+        init.drop(begin + 1).take(12).any { it.contains("p8b_main.p8v_constant") } shouldBe true
+        init.drop(begin + 1).take(20).any { it.contains("p8b_main.p8v_derived") } shouldBe true
+    }
+
+    test("standalone struct with negative signed fields emits signed directives") {
+        val src = $$"""
+            %option no_sysinit
+            main {
+                struct S {
+                    byte b
+                    word w
+                    long l
+                }
+                &ubyte result = $0340
+                sub start() {
+                    ^^S s = ^^S : [-5, -1234, -100000]
+                    if s^^.b == -5 and s^^.w == -1234 and s^^.l == -100000
+                        result = 1
+                    else
+                        result = 2
+                }
+            }
+        """.trimIndent()
+        val compileResult = compileText(C64Target(), false, src, outputDir, newCodegen = true, writeAssembly = true)!!
+        val asm = compileResult.compilationOptions.outputDir.resolve(compileResult.compilerAst.name + ".asm").readText()
+        val lines = asm.lines().map { it.trim() }
+
+        fun emitsDirective(directive: String, value: String): Boolean =
+            lines.any { line ->
+                val parts = line.split(Regex("\\s+"))
+                parts.size >= 2 && parts[0] == directive && parts[1] == value
+            }
+
+        emitsDirective(".char", "-5") shouldBe true
+        emitsDirective(".sint", "-1234") shouldBe true
+        emitsDirective(".dint", "-100000") shouldBe true
+    }
+
+    test("romable string/array initializers are emitted as inline data not dropped in bss") {
+        val src = $$"""
+            %option no_sysinit
+            %option romable
+            %launcher none
+            %address $1000
+            main {
+                str @shared s = "abc"
+                ubyte[3] @shared a = [1,2,3]
+                byte[2] @shared sb = [-5, -6]
+                word[2] @shared @nosplit sw = [-1234, -5678]
+                long[2] @shared sl = [-100000, -200000]
+                uword @shared w = 1234
+                byte @shared b = -5
+                word @shared w2 = -1234
+                &ubyte result = $0340
+                sub start() {
+                    if a[1] == 2 and w == 1234 and s[0] != 0
+                            and sb[0] == -5 and sb[1] == -6
+                            and sw[0] == -1234 and sw[1] == -5678
+                            and sl[0] == -100000 and sl[1] == -200000
+                            and b == -5 and w2 == -1234
+                        result = 1
+                    else
+                        result = 2
+                }
+            }
+        """.trimIndent()
+
+        // classic 6502 was always correct for romable; use it as the parity reference
+        val classic = compileText(Cx16Target(), false, src, outputDir, newCodegen = false, writeAssembly = true, varsAddress = 0x8000u)!!
+        val classicLines = classic.compilationOptions.outputDir
+            .resolve(classic.compilerAst.name + ".asm").readText()
+            .lines().map { it.trim() }
+        classicLines.any { it.startsWith("p8v_a") && it.contains(".byte") } shouldBe true
+        classicLines.any { it.startsWith("p8v_sb") && it.contains(".char") } shouldBe true
+        classicLines.any { it.startsWith("p8v_sw") && it.contains(".sint") } shouldBe true
+        classicLines.any { it.startsWith("p8v_sl") && it.contains(".dint") } shouldBe true
+
+        // -newcodegen used to mark every romable variable inBss, zeroing out the string/array bytes
+        val result = compileText(Cx16Target(), false, src, outputDir, newCodegen = true, writeAssembly = true, varsAddress = 0x8000u)!!
+        val asm = result.compilationOptions.outputDir.resolve(result.compilerAst.name + ".asm").readText()
+        val lines = asm.lines().map { it.trim() }
+
+        // the byte array must be emitted as initialized .byte data, and never as a zeroed .fill
+        lines.any { it.startsWith("p8b_main.p8v_a") && it.contains(".byte") } shouldBe true
+        lines.none { it.startsWith("p8b_main.p8v_a") && it.contains(".fill") } shouldBe true
+        // signed arrays must keep their values too (.char for signed bytes,
+        // .sint for @nosplit word arrays, .dint for longs)
+        lines.any { it.startsWith("p8b_main.p8v_sb") && it.contains(".char") } shouldBe true
+        lines.any { it.startsWith("p8b_main.p8v_sw") && it.contains(".sint") } shouldBe true
+        lines.any { it.startsWith("p8b_main.p8v_sl") && it.contains(".dint") } shouldBe true
+        for (arr in listOf("p8v_sb", "p8v_sw", "p8v_sl")) {
+            lines.none { it.startsWith("p8b_main.$arr") && it.contains(".fill") } shouldBe true
+        }
+        // the string label must be followed by .byte data (not a .fill in bss)
+        val sIdx = lines.indexOfFirst { it.startsWith("p8b_main.p8v_s ") || it.startsWith("p8b_main.p8v_s\t") }
+        (sIdx >= 0 && lines[sIdx + 1].startsWith(".byte")) shouldBe true
+        lines.none { it.startsWith("p8b_main.p8v_s") && it.contains(".fill") } shouldBe true
+
+        // runtime: the initializers must actually be readable
+        val machine = result.simulate()
+        machine.assertMemory(0x340, 1)
+        val classicMachine = classic.simulate()
+        classicMachine.assertMemory(0x340, 1)
+    }
+
+    test("romable zeropage array initializer gets runtime copy from inline shadow data") {
+        val src = $$"""
+            %option no_sysinit
+            %option romable
+            %launcher none
+            %address $1000
+            %zeropage basicsafe
+            main {
+                ubyte[2] @requirezp za = [7, 8]
+                &ubyte result = $0340
+                sub start() {
+                    if za[0] == 7 and za[1] == 8
+                        result = 1
+                    else
+                        result = 2
+                }
+            }
+        """.trimIndent()
+
+        val result = compileText(Cx16Target(), false, src, outputDir, newCodegen = true, writeAssembly = true, varsAddress = 0x8000u)!!
+        val asm = result.compilationOptions.outputDir.resolve(result.compilerAst.name + ".asm").readText()
+        val lines = asm.lines().map { it.trim() }
+        // the initializer bytes must live in an inline shadow variable, the zp array itself is filled at runtime
+        lines.any { it.startsWith("p8b_main.p8v_za_init_value") && it.contains(".byte") } shouldBe true
+
+        val machine = result.simulate()
+        machine.assertMemory(0x340, 1)
+    }
+
+    test("newcodegen inline initialized data groups explicitly aligned vars last, ascending") {
+        val src = $$"""
+            %option no_sysinit
+            %launcher none
+            main {
+                str @align64 @shared a1 = "alpha"
+                ubyte[4] @shared u = [1,2,3,4]
+                str @alignpage @shared a2 = "beta"
+                ubyte[8] @shared v = [1,2,3,4,5,6,7,8]
+                str @alignword @shared a3 = "gamma"
+                ubyte[3] @shared t = [9,8,7]
+                sub start() { }
+            }
+        """.trimIndent()
+        val result = compileText(C64Target(), false, src, outputDir, newCodegen = true, writeAssembly = true, assemble = false)!!
+        val asm = result.compilationOptions.outputDir.resolve("${result.compilerAst.name}.asm").readText()
+        val lines = asm.lines().map { it.substringBefore(';').trim() }
+        fun idx(label: String) = lines.indexOfFirst { it.startsWith("p8b_main.p8v_$label") }
+
+        // unaligned initialized vars stay in declaration order and pack without any align directives
+        (idx("u") < idx("v") && idx("v") < idx("t")) shouldBe true
+        // aligned vars move to the end in ascending alignment order, each with its single .align
+        (idx("t") < idx("a3") && idx("a3") < idx("a1") && idx("a1") < idx("a2")) shouldBe true
+        lines[idx("a3") - 1] shouldBe ".align  2"
+        lines[idx("a1") - 1] shouldBe $$".align  $40"
+        lines[idx("a2") - 1] shouldBe $$".align  $0100"
     }
 })

@@ -127,7 +127,7 @@ class IRUnusedCodeRemover(
             val (base, displacement) = when(val memory = ins.memory) {
                 is MemoryReference.Direct -> memory.base to memory.displacement
                 is MemoryReference.Indexed -> memory.base to memory.displacement
-                is MemoryReference.Indirect, null -> return@forEachInstruction
+                is MemoryReference.Indirect, is MemoryReference.IndirectIndexed, null -> return@forEachInstruction
             }
             if(base is AddressBase.Absolute)
                 addresses += base.address.value.toLong() + displacement

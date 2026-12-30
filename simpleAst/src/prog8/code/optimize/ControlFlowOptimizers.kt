@@ -37,7 +37,7 @@ internal object ControlFlowOptimizers {
         }
 
         var changes = 0
-        for ((node, takeTrue, parent) in toOptimize) {
+        for ([node, takeTrue, parent] in toOptimize) {
             val index = parent.children.indexOf(node)
             if (index == -1) continue
 
@@ -73,7 +73,7 @@ internal object ControlFlowOptimizers {
         }
 
         var changes = 0
-        for ((node, selected) in toOptimize) {
+        for ([node, selected] in toOptimize) {
             val parent = node.parent
             val index = parent.children.indexOf(node)
             if (index == -1) continue
@@ -172,5 +172,58 @@ internal object ControlFlowOptimizers {
             changes++
         }
         return changes
+    }
+
+    /**
+     * Removes negated conditions from if-else statements (when there is an else part) and
+     * if-expressions by swapping their branches, which the code generators require.
+     */
+    fun normalizeNegatedConditions(program: PtProgram) {
+        // Mutates in place inside the walk callback, unlike the collect-then-mutate passes
+        // above: this is safe because walkAst fully runs the callback before descending into
+        // children, and the while loop collapses nested nots before that descent happens.
+        walkAst(program) { node, _ ->
+            when (node) {
+                is PtIfElse -> {
+                    if (node.hasElse()) {
+                        var condition = node.condition
+                        while (true) {
+                            val inner = unwrapCasts(condition)
+                            if (inner !is PtPrefix || inner.operator != "not")
+                                break
+                            val ifScope = node.ifScope
+                            val elseScope = node.elseScope
+                            node.setChild(0, inner.value)
+                            node.setChild(1, elseScope)
+                            node.setChild(2, ifScope)
+                            condition = inner.value
+                        }
+                    }
+                }
+                is PtIfExpression -> {
+                    var condition = node.condition
+                    while (true) {
+                        val inner = unwrapCasts(condition)
+                        if (inner !is PtPrefix || inner.operator != "not")
+                            break
+                        val truevalue = node.truevalue
+                        val falsevalue = node.falsevalue
+                        node.setChild(0, inner.value)
+                        node.setChild(1, falsevalue)
+                        node.setChild(2, truevalue)
+                        condition = inner.value
+                    }
+                }
+                else -> {}
+            }
+            true
+        }
+    }
+
+    private fun unwrapCasts(expr: PtExpression): PtExpression {
+        var e = expr
+        while (e is PtTypeCast)
+            e = e.value
+        return e
     }
 }

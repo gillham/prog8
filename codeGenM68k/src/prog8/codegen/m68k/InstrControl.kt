@@ -97,8 +97,7 @@ internal fun AsmGen.translateControl(insn: IRInstruction, forwardedImmediateCall
                 }
 
                 invalidateD0Cache()
-                for(arg in callSite.arguments)
-                    translateArgument(arg)
+                emitCallArguments(callSite)
                 if(amigaTarget.name!=null) {
                     emitLine("jsr  ${amigaTarget.name}(a6)")    // do the actual call (symbolic ref)
                 } else {
@@ -186,15 +185,15 @@ internal fun AsmGen.translateControl(insn: IRInstruction, forwardedImmediateCall
 
         Opcode.PUSHST -> {
             // Save CCR to the stack; the 68010+ memory form is register-neutral and word-aligned.
-            if(program.options.compTarget.cpu == CpuType.M68000)
-                error("the 68000 cpu cannot save/restore the status bits using a nonprivileged instruction. This is required to implement the 'PUSHST/POPST' IR opcodes. Compile for 68010 or higher cpu or change the code such that PUSHST/POPST are no longer used (sometimes complicated rol/ror operations need it)")
+            if(statusFlagsUnsupportedOn68000("PUSHST"))
+                return
             emitLine("move  ccr, -(sp)")
         }
 
         Opcode.POPST -> {
             // Restore CCR from the stack (register-neutral on 68010+).
-            if(program.options.compTarget.cpu == CpuType.M68000)
-                error("the 68000 cpu cannot save/restore the status bits using a nonprivileged instruction. This is required to implement the 'PUSHST/POPST' IR opcodes. Compile for 68010 or higher cpu or change the code such that PUSHST/POPST are no longer used (sometimes complicated rol/ror operations need it)")
+            if(statusFlagsUnsupportedOn68000("POPST"))
+                return
             emitLine("move  (sp)+, ccr")
         }
 
@@ -217,7 +216,7 @@ internal fun AsmGen.translateControl(insn: IRInstruction, forwardedImmediateCall
             val dstReg = insn.requireIntDest().intNumber
             val srcReg = insn.requireIntSourceA().intNumber
             val type = insn.type ?: IRDataType.WORD
-            directDataMove(dstReg, srcReg)?.let { (d, s) ->
+            directDataMove(dstReg, srcReg)?.let { [d, s] ->
                 emitLine("move.b  $s, $d")
                 invalidateD0CacheForSlot(dstReg)
                 return
@@ -229,7 +228,7 @@ internal fun AsmGen.translateControl(insn: IRInstruction, forwardedImmediateCall
         Opcode.LSIGW -> {
             val dstReg = insn.requireIntDest().intNumber
             val srcReg = insn.requireIntSourceA().intNumber
-            directDataMove(dstReg, srcReg)?.let { (d, s) ->
+            directDataMove(dstReg, srcReg)?.let { [d, s] ->
                 emitLine("move.w  $s, $d")
                 invalidateD0CacheForSlot(dstReg)
                 return
@@ -380,7 +379,7 @@ internal fun AsmGen.translateControl(insn: IRInstruction, forwardedImmediateCall
                 }
                 IRDataType.LONG -> {
                     // no extension needed
-                    directDataMove(dstReg, srcReg)?.let { (d, s) ->
+                    directDataMove(dstReg, srcReg)?.let { [d, s] ->
                         emitLine("move.l  $s, $d")
                         invalidateD0CacheForSlot(dstReg)
                         return
@@ -423,7 +422,7 @@ internal fun AsmGen.translateControl(insn: IRInstruction, forwardedImmediateCall
                 }
                 IRDataType.LONG -> {
                     // no extension needed
-                    directDataMove(dstReg, srcReg)?.let { (d, s) ->
+                    directDataMove(dstReg, srcReg)?.let { [d, s] ->
                         emitLine("move.l  $s, $d")
                         invalidateD0CacheForSlot(dstReg)
                         return
@@ -855,6 +854,23 @@ internal fun AsmGen.translateControl(insn: IRInstruction, forwardedImmediateCall
     }
 }
 
+/**
+ * The 68000 has no nonprivileged instruction that reads or writes the CCR, so PUSHST/POPST cannot
+ * be implemented on it. Reports a clean compile error (or throws without an error reporter) and
+ * returns true when the instruction must be skipped.
+ */
+private fun AsmGen.statusFlagsUnsupportedOn68000(op: String): Boolean {
+    if(program.options.compTarget.cpu != CpuType.M68000)
+        return false
+    val msg = "the 68000 cpu cannot save/restore the status bits with a nonprivileged instruction, " +
+        "which the '$op' IR instruction needs (status flag values or carry-dependent expressions). " +
+        "Compile for 68010 or higher (amiga1200, qemu68k) or change the code so that the status flags don't have to be preserved"
+    if(errors == null)
+        error(msg)
+    errors.err(msg, currentSubPosition)
+    return true
+}
+
 // === CALL translation with argument handling ===
 
 private data class HardwareRegisterMove(var source: String, val target: String, val type: IRDataType)
@@ -906,14 +922,13 @@ private fun AsmGen.scheduleHardwareRegisterMoves(moves: List<HardwareRegisterMov
     }
 }
 
-private fun AsmGen.translateCall(fnLabel: String, callSite: CallSite, forwardedImmediateCall: ImmediateCallOptimization? = null) {
-    if (fnLabel == "sys.memcopy" && emitInlineMemcopyCall(callSite, forwardedImmediateCall))
-        return
-
+private fun AsmGen.emitCallArguments(
+    callSite: CallSite,
+    fnLabel: String? = null,
+    forwardedImmediateCall: ImmediateCallOptimization? = null,
+    paramNameFor: (Int) -> String? = { null }
+) {
     // Emit non-constant arguments first, then constant immediates just before the call to avoid clobbering.
-    val paramNames = program.allSubs().find { it.label == fnLabel }?.parameters?.map { it.name } ?: emptyList()
-    fun paramNameFor(index: Int): String? =
-        paramNames.getOrNull(index)?.substringAfterLast('.')?.removePrefix("p8v_")
     val forwardedRegs = forwardedImmediateCall?.loads?.keys ?: emptySet()
     fun slotTargetReg(arg: CallArgument): String? {
         val slot = (arg.location as? CallLocation.HardwareRegister)?.slot ?: return null
@@ -928,7 +943,7 @@ private fun AsmGen.translateCall(fnLabel: String, callSite: CallSite, forwardedI
 
     val scheduledArguments = mutableSetOf<Int>()
     val registerMoves = mutableListOf<HardwareRegisterMove>()
-    for ((index, arg) in callSite.arguments.withIndex()) {
+    for ([index, arg] in callSite.arguments.withIndex()) {
         if (arg.source !is RegisterCallSource) continue
         if (arg.registerSource.register in forwardedRegs || arg.registerSource.isFloat) continue
         val target = slotTargetReg(arg) ?: continue
@@ -948,11 +963,11 @@ private fun AsmGen.translateCall(fnLabel: String, callSite: CallSite, forwardedI
     }
 
     val preEmittedArguments = mutableSetOf<Int>()
-    for ((index, arg) in callSite.arguments.withIndex()) {
+    for ([index, arg] in callSite.arguments.withIndex()) {
         if (arg.location is CallLocation.HardwareRegister) continue
         if (arg.source !is RegisterCallSource) continue
         if (arg.registerSource.register in forwardedRegs) continue
-        translateArgument(arg, fnLabel, forwardedImmediateCall, paramNameFor(index))
+        translateArgument(arg, fnLabel, forwardedImmediateCall, paramNameFor(index), index)
         preEmittedArguments.add(index)
     }
 
@@ -963,7 +978,7 @@ private fun AsmGen.translateCall(fnLabel: String, callSite: CallSite, forwardedI
     // so this preserves every working order; skip any argumentTuple whose target is read by a
     // later argumentTuple.
     val hoisted = mutableSetOf<Int>()
-    for ((index, arg) in callSite.arguments.withIndex()) {
+    for ([index, arg] in callSite.arguments.withIndex()) {
         if (index in scheduledArguments || index in preEmittedArguments) continue
         // Only staged register reads need hoisting; immediates read nothing.
         // Stack-slot pushes keep their order (layout!), other locations too.
@@ -980,17 +995,27 @@ private fun AsmGen.translateCall(fnLabel: String, callSite: CallSite, forwardedI
         if (!targetReadLater) hoisted.add(index)
     }
     for (index in hoisted)
-        translateArgument(callSite.arguments[index], fnLabel, forwardedImmediateCall, paramNameFor(index))
+        translateArgument(callSite.arguments[index], fnLabel, forwardedImmediateCall, paramNameFor(index), index)
     scheduleHardwareRegisterMoves(registerMoves, unavailableScratchRegisters)
-    for ((index, arg) in callSite.arguments.withIndex()) {
+    for ([index, arg] in callSite.arguments.withIndex()) {
         if (index in hoisted || index in scheduledArguments || index in preEmittedArguments) continue
         if (arg.source is RegisterCallSource && arg.registerSource.register in forwardedRegs) continue
-        translateArgument(arg, fnLabel, forwardedImmediateCall, paramNameFor(index))
+        translateArgument(arg, fnLabel, forwardedImmediateCall, paramNameFor(index), index)
     }
-    for ((index, arg) in callSite.arguments.withIndex()) {
+    for ([index, arg] in callSite.arguments.withIndex()) {
         if (arg.source !is RegisterCallSource || arg.registerSource.register !in forwardedRegs) continue
-        translateArgument(arg, fnLabel, forwardedImmediateCall, paramNameFor(index))
+        translateArgument(arg, fnLabel, forwardedImmediateCall, paramNameFor(index), index)
     }
+}
+
+private fun AsmGen.translateCall(fnLabel: String, callSite: CallSite, forwardedImmediateCall: ImmediateCallOptimization? = null) {
+    if (fnLabel == "sys.memcopy" && emitInlineMemcopyCall(callSite, forwardedImmediateCall))
+        return
+
+    val paramNames = program.allSubs().find { it.label == fnLabel }?.parameters?.map { it.name } ?: emptyList()
+    fun paramNameFor(index: Int): String? =
+        paramNames.getOrNull(index)?.substringAfterLast('.')?.removePrefix("p8v_")
+    emitCallArguments(callSite, fnLabel, forwardedImmediateCall, ::paramNameFor)
 
     // Check if this call targets an inline asmsub — emit its body directly instead of jsr
     val inlineTarget = program.allAsmSubs().find { it.label == fnLabel && it.isInline }
@@ -1113,7 +1138,8 @@ private fun AsmGen.translateArgument(
     arg: CallArgument,
     fnLabel: String? = null,
     forwardedImmediateCall: ImmediateCallOptimization? = null,
-    paramName: String? = null
+    paramName: String? = null,
+    argIndex: Int = -1
 ) {
     // If the argument has a calling convention slot, load it into that hardware register
     val slot = (arg.location as? CallLocation.HardwareRegister)?.slot
@@ -1153,6 +1179,31 @@ private fun AsmGen.translateArgument(
 
         // Stack argument: push into the parameter's word-packed slot, landing at the slot's base byte.
         if (arg.location is CallLocation.FrameSlot) {
+            val directMemory = if (argIndex >= 0) forwardedImmediateCall?.directMemoryPushes?.get(argIndex) else null
+            if (directMemory != null) {
+                val target = resolveMemory(directMemory)
+                val comment = when (argReg.type) {
+                    IRDataType.BYTE -> (if (paramName != null) "$paramName " else "") + "(note: pushed as a word)"
+                    else -> paramName.orEmpty()
+                }
+                emitLine("move${dtSuffix(argReg.type)}  $target,-(sp)", comment)
+                return
+            }
+            val immediatePush = if (argIndex >= 0) forwardedImmediateCall?.immediateStackPushes?.get(argIndex) else null
+            if (immediatePush is ImmediateOperand.Integer || immediatePush is ImmediateOperand.SymbolAddress) {
+                val comment = when (argReg.type) {
+                    IRDataType.BYTE -> (if (paramName != null) "$paramName " else "") + "(note: pushed as a word)"
+                    else -> paramName.orEmpty()
+                }
+                if (immediatePush is ImmediateOperand.Integer) {
+                    emitLine("move${dtSuffix(argReg.type)}  #${immediatePush.value},-(sp)", comment)
+                } else if (immediatePush is ImmediateOperand.SymbolAddress) {
+                    val resolved = resolveSymbolRef(immediatePush.symbol)
+                    val addr = if (immediatePush.offset != 0) "$resolved+${immediatePush.offset}" else resolved
+                    emitLine("pea  $addr", comment)
+                }
+                return
+            }
             if (argReg.isFloat) {
                 // the FPU has no absolute-long addressing mode, so the value travels via fp0; the push reserves the slot
                 emitFmoveFloat(floatOperand(argReg.floatNumber), FP_ACC)

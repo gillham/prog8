@@ -16,6 +16,7 @@ import prog8.intermediate.IRStStaticVariable
 import prog8.intermediate.ImmediateOperand
 import prog8.intermediate.MemoryReference
 import prog8.intermediate.Opcode
+import prog8.intermediate.RegisterOperand
 import prog8.intermediate.requireDest
 import prog8.intermediate.requireHardwareSlot
 import prog8.intermediate.requireImmediate
@@ -57,6 +58,14 @@ internal fun FunctionLowering.lowerMemory(ins: IRInstruction) {
         Opcode.STOREP_INC -> {
             val value = readWide(ins.requireSrcA())
             postIncrement(ins) { pointer, type -> emit(LlvmInstruction.Store(convert(value, type), pointer, align = alignment(type))) }
+        }
+        Opcode.LOADP_DEC -> {
+            val dest = ins.requireDest()
+            preDecrement(ins) { pointer, type -> write(dest, derive(dest.register.toString(), type) { LlvmInstruction.Load(it, pointer, align = alignment(type)) }) }
+        }
+        Opcode.STOREP_DEC -> {
+            val value = readWide(ins.requireSrcA())
+            preDecrement(ins) { pointer, type -> emit(LlvmInstruction.Store(convert(value, type), pointer, align = alignment(type))) }
         }
         Opcode.LOADHR -> {
             val destination = ins.requireDest()
@@ -118,7 +127,7 @@ private fun FunctionLowering.isVolatile(memory: MemoryReference, type: LlvmType)
     val (base, displacement) = when (memory) {
         is MemoryReference.Direct -> memory.base to memory.displacement
         is MemoryReference.Indexed -> memory.base to memory.displacement
-        is MemoryReference.Indirect -> return false
+        is MemoryReference.Indirect, is MemoryReference.IndirectIndexed -> return false
     }
     val address = when (base) {
         is AddressBase.Absolute -> base.address.value.toLong()
@@ -140,6 +149,9 @@ private fun FunctionLowering.memoryAddress(memory: MemoryReference): LlvmValue =
     is MemoryReference.Direct -> baseAddress(memory.base, memory.displacement)
     is MemoryReference.Indexed -> offsetAddress(baseAddress(memory.base, memory.displacement), scaledIndex(memory))
     is MemoryReference.Indirect -> offsetAddress(pointerValue(memory.pointer), LlvmValue.IntConstant(memory.displacement.toLong(), builder.mapper.intPtr))
+    is MemoryReference.IndirectIndexed -> offsetAddress(
+        offsetAddress(pointerValue(memory.pointer), LlvmValue.IntConstant(memory.displacement.toLong(), builder.mapper.intPtr)),
+        scaledIndex(memory.index, memory.scale))
 }
 
 /** Fixed addresses inside memory-mapped variables use their backing storage, all other fixed addresses stay as they are. */
@@ -154,12 +166,15 @@ private fun FunctionLowering.baseAddress(base: AddressBase, displacement: Int): 
 }
 
 // like the VM, which reads an index register as unsigned
-private fun FunctionLowering.scaledIndex(memory: MemoryReference.Indexed): LlvmValue {
+private fun FunctionLowering.scaledIndex(memory: MemoryReference.Indexed): LlvmValue = scaledIndex(memory.index, memory.scale)
+
+// the index is unsigned, as on the VM
+private fun FunctionLowering.scaledIndex(indexOperand: RegisterOperand, scale: Int): LlvmValue {
     val intPtr = builder.mapper.intPtr
-    val index = convert(asInteger(read(memory.index)), intPtr, "index")
-    if (memory.scale == 1)
+    val index = convert(asInteger(read(indexOperand)), intPtr, "index")
+    if (scale == 1)
         return index
-    return derive("offset", intPtr) { LlvmInstruction.BinaryOp(BinaryOperator.MUL, it, index, LlvmValue.IntConstant(memory.scale.toLong(), intPtr)) }
+    return derive("offset", intPtr) { LlvmInstruction.BinaryOp(BinaryOperator.MUL, it, index, LlvmValue.IntConstant(scale.toLong(), intPtr)) }
 }
 
 private fun FunctionLowering.offsetAddress(address: LlvmValue, offset: LlvmValue): LlvmValue =
@@ -179,6 +194,21 @@ private fun FunctionLowering.postIncrement(ins: IRInstruction, access: (pointer:
     val size = LlvmValue.IntConstant(builder.mapper.byteSize(type).toLong(), builder.mapper.intPtr)
     val next = derive("ptr", LlvmType.Ptr) { LlvmInstruction.GetElementPtr(it, LlvmType.I8, pointer, listOf(size), inBounds = false) }
     emit(LlvmInstruction.Store(convert(next, storage, "ptr"), variable, align = alignment(storage), volatile = volatile))
+}
+
+/** LOADP_DEC and STOREP_DEC move the pointer variable of their memory operand back by the access size, then access memory through it. */
+private fun FunctionLowering.preDecrement(ins: IRInstruction, access: (pointer: LlvmValue, type: LlvmType) -> Unit) {
+    val memory = ins.requireMemory()
+    require(pointerArray(memory) == null) { "${ins.opcode} in ${sub.label} moves back an element of pointer array ${memory.symbolName}, which isn't supported" }
+    val variable = memoryAddress(memory)
+    val storage = pointerVariableType(memory)
+    val volatile = isVolatile(memory, storage)
+    val pointer = convert(derive("ptr", storage) { LlvmInstruction.Load(it, variable, align = alignment(storage), volatile = volatile) }, LlvmType.Ptr, "ptr")
+    val type = typeOf(checkNotNull(ins.type))
+    val size = LlvmValue.IntConstant(-builder.mapper.byteSize(type).toLong(), builder.mapper.intPtr)
+    val previous = derive("ptr", LlvmType.Ptr) { LlvmInstruction.GetElementPtr(it, LlvmType.I8, pointer, listOf(size), inBounds = false) }
+    emit(LlvmInstruction.Store(convert(previous, storage, "ptr"), variable, align = alignment(storage), volatile = volatile))
+    access(previous, type)
 }
 
 /** Normally a pointer variable, but IR code can also keep an address in a word or long variable. */
@@ -307,7 +337,7 @@ internal object PointerArrayAccess {
                 if (offset == 0L) scaled
                 else derived("slot", indexType) { LlvmInstruction.BinaryOp(BinaryOperator.ADD, it, scaled, constant(offset)) }
             }
-            is MemoryReference.Indirect -> error("an indirect reference has no symbol")
+            is MemoryReference.Indirect, is MemoryReference.IndirectIndexed -> error("an indirect reference has no symbol")
         }
         return derived("elem", LlvmType.Ptr) { LlvmInstruction.GetElementPtr(it, LlvmType.Ptr, array.address, listOf(element)) }
     }

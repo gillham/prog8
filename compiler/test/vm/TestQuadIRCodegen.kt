@@ -180,7 +180,13 @@ main {
         val start = ir.instructionsOf("main.start")
         start.withOpcode(Opcode.LSIGL, IRDataType.QUAD).size shouldBe 1
         start.withOpcode(Opcode.EXTQ, IRDataType.POINTER).size shouldBe 1
-        start.withOpcode(Opcode.STOREI, IRDataType.QUAD).map { (it.requireMemory() as MemoryReference.Indirect).displacement } shouldBe listOf(1, 9)
+        start.withOpcode(Opcode.STOREI, IRDataType.QUAD).map {
+            when(val mem = it.requireMemory()) {
+                is MemoryReference.Indirect -> mem.displacement
+                is MemoryReference.IndirectIndexed -> mem.displacement
+                else -> -1
+            }
+        } shouldBe listOf(1, 9)
         start.withOpcode(Opcode.LOADI, IRDataType.QUAD).size shouldBe 2
         start.quadImmediates(Opcode.LOAD).contains(6000000000L) shouldBe true
         start.withOpcode(Opcode.STOREM, IRDataType.QUAD).any { it.requireMemory().absoluteAddress?.value == 4000u } shouldBe true
@@ -333,8 +339,9 @@ main {
     }
 }"""
         val start = irFor(src).instructionsOf("main.start")
-        start.withOpcode(Opcode.EXT, IRDataType.WORD).size shouldBe 1
-        start.withOpcode(Opcode.LSLI, IRDataType.LONG).size shouldBe 1
+        // the VM computes an indexed address in 32 bits
+        val indexed = start.mapNotNull { it.memory as? MemoryReference.IndirectIndexed }
+        indexed.map { it.scale } shouldBe listOf(16)
         start.withOpcode(Opcode.LSLI, IRDataType.WORD).size shouldBe 0
     }
 

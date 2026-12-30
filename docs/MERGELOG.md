@@ -96,6 +96,120 @@ under a heading says that it was looked at. One line for each change, with the c
 
 ## Entries
 
+## master 660915201 .. ee87dea64, merged 2026-12-30
+
+### Language and grammar
+nothing
+
+### Builtin functions
+- `lsb`, `msb`, `lsw` and `msw` take a pointer argument without a cast; `msw` and `lsw` of a pointer are no longer
+  folded to 0 and to the argument on targets with pointers wider than 2 bytes (f2d0c8fb8, bed26ccbf)
+- `pushw` no longer takes a pointer (f2d0c8fb8)
+
+### Library
+- every target: new `sys.bswap16`, `sys.bswap32`, `sys.read_le_uword`, `sys.read_be_uword`, `sys.read_le_long`,
+  `sys.read_be_long`, `sys.bswap16_array`, `sys.bswap32_array` in `shared_endian_helpers.p8` (fd7116f3e, d46babfc7)
+- c64, cx16: new module `sysargs`, for the arguments of a BASIC `SYS` line (e05b6cee0)
+- `strings.split` takes `^^pointer parts` instead of `^^uword parts` (bed26ccbf)
+- virtual: the crc routines of `math` and the string conversions of `textio` walk a `^^ubyte` instead of `cx16.r0`
+  and `cx16.r12`-`cx16.r14`; the crc routines clobber only R14 and R15 now (bed26ccbf)
+- m68k: `conv.str2word` and `conv.str2byte` fixed for negative numbers (69ad459bf); Amiga sound streaming handles
+  the first audio interrupt request (ef896044f)
+
+### IR
+- format 9: the indexed indirect memory reference `[rPtr.p+disp+rIdx.w*scale]`, used by `loadi`, `storei` and
+  `storezi`; only on targets where `supportsIndirectIndexedMemory` is set, which is every target but 6502
+  (f2d0c8fb8)
+- new instructions `loadp_dec` and `storep_dec` (types `b`, `w`, `l`): pre-decrement the pointer variable, then
+  access (53f9829b5)
+- the peephole optimizer has a local common subexpression pass for integer arithmetic (217b65d6f) and removes
+  repeated loads from the same memory (a8ef73ad0); the pointer post-increment fusion no longer advances `p += 2` by
+  3 (d46babfc7)
+- m68k: the first two integer arguments of a normal call go in `D0`/`D1`, the first two pointers in `A0`/`A1`, the
+  first two floats in `FP0`/`FP1`; a `.p8ir` file shows them as `call f(r2.w@s10,...)` and `loadhr` in the callee
+  (2a35d7fdd, 5c5cee395)
+- romable mode keeps initialized strings and arrays (ad3c0daa2); on 6502, numeric initializers stay code that runs
+  at every program start (cb115195b)
+
+### Errors and warnings
+- on targets with pointers wider than 2 bytes (virtual, m68k, llvm32, llvm64) a pointer is not assigned to or
+  compared with a `uword` without a cast: "cannot assign ... to uword on a 32-bit-pointer target; use an explicit
+  typecast" and "cannot compare ..." (bed26ccbf, c97ffeb3f)
+- "repeat count cannot be negative" (was a crash, U106), "invalid IR code in %ir block: ..." (U115), "cannot have
+  more than 16 return values", "cannot have more than 8 float return values on this target", "too many return
+  values for the 6502 target", "can only have a single float value in a multi-value result on 6502 targets", swap
+  checks ("cannot swap string values", "swap operands must have the same type"), "for loop variable must be a
+  variable, not a struct field", "value #N for float field ... must be a constant numeric value", "the romable option
+  is not supported on the m68k targets", "When ROMable code is selected, floating point support is not available"
+  (85e493ca1, e6623f1ac, 5ed126991, d26a35c65, 1ac63bd25)
+- memory regions over 256 bytes on 6502 take a word index; "16-bit index on a memory-mapped array can only be
+  assigned in a plain or augmented assignment", "swap() on a memory-mapped array element with a 16-bit index is not
+  supported", "memory region with 16-bit index does not support element type ..." (adc7fe78a, 337fce78d, 1cde1879e)
+- `@requirezp` on a target without a zero page is a warning, not an error (125b83d92); "repeat using a long counter
+  could be very slow" is a warning; swapping struct instances gives an info message
+
+### Command line
+nothing
+
+### Conventions of 6502 programs
+- division and remainder by a constant use new routines in `math.asm`, word multiplications by a constant are
+  shorter (36c08a5cf, f758b90ed, 92ce13aa9); compound `if` conditions become branch chains (1f28fb751); direct struct
+  instance fields use absolute addressing (681d6c1fb)
+- a memory region of more than 256 bytes is indexed with a word, a small one with the low byte (adc7fe78a,
+  26121489a, 95bc75a1b, 337fce78d)
+
+### Bugs fixed
+- compiler crashes found in upstream's audits, among them `repeat` with a negative count, a numeric literal cast to
+  a typed pointer, a `not` condition the optimizer introduced, long pointer-array stores that clobbered the source
+  (85e493ca1, e6623f1ac, 5ed126991, 64526a65c, aa89e4f58, cea30dad9, ee87dea64)
+- 6502: struct-array initializers and long field reads (a62dfb877, U110), address-of struct fields in initializers
+  (7ac167341); new6502: BSS sizes, `@dirty` placement and alignment groups (92710a984, U67), scalar initializers and
+  struct fields (b224fde7e), the pointer post-increment scratch address (fd7116f3e)
+- m68k: global pointer variables (8707c6033), initialized data placement, float encoding and address tables
+  (1ac63bd25, U85), index registers in zero-extending indexed loads (53777f84e)
+- removed from `docs/UPSTREAM-ISSUES.md` as their repros pass on `master` at ee87dea64: U6, U25, U30, U56, U67, U85,
+  U104, U106, U110, U112, U115. For each, the branch keeps whichever of the two fixes this merge's conflict
+  resolution took (see below); the branch tests of all of them pass
+- checked on `master` at ee87dea64: all repros of `bugs/check.py`. The repros that need an emulator give the same code
+  in their own blocks as on `master` at 660915201, apart from U80, U85 and U87, run on qemu68k: U85 is fixed, U80 and
+  U87 behave as before
+- new: U139 (a literal cast to a typed pointer loses the pointer scaling, 64526a65c), U140 (two `swap` temporaries
+  with one name), U141 (a negative index through a pointer reads the wrong address on virtual and m68k, f2d0c8fb8);
+  the branch has fixes for all three
+
+### LLVM branch only
+- the indexed memory reference is lowered in `codeGenLlvm` (`InstrMemory.kt`), with the index zero-extended;
+  `loadp_dec` and `storep_dec` too, through a pre-decrement of the pointer variable. A signed, long or quad index on
+  targets with pointers wider than 2 bytes doesn't use the indexed form (`IRCodeGen.indexFitsWordRegister`), which
+  keeps U55 fixed and avoids U141; the VM has the quad cases of the new instructions
+- `quadArgument` in `BuiltinFuncGen` treats an 8-byte pointer as a quad, since `msb`/`msw` now get the pointer
+  itself and not a `uquad` cast
+- the peephole optimizer: upstream's rewrite of the pointer fusion is taken, with the branch's checks put back (the
+  `loadm`/`incm` of a `pointer` or `long` only, and no fusion past another access to the variable)
+- `shared_llvm_endian_helpers.p8`: the endian helpers for the llvm targets, which read the bytes one at a time
+  because llvm16 has big-endian 6809 profiles
+- `VariousCleanups`: upstream's fold of a numeric literal cast to a typed pointer is left out (U139); the branch's U6
+  fix covers the crash it was for
+- `CodeDesugarer`: upstream's swap temporaries with the branch's hoisted declaration and `prog8_swaptmp_` names,
+  which skip a name the subroutine already has (U140); the 2D array index helper gets upstream's word index for
+  big 6502 memory regions, with the element size only computed for those
+- m68k: a `.p8ir` file keeps the allocation hints of promoted vregs in a new optional SUB attribute `VREGHINTS`
+  (`r164:A`, `fr3:S`), the vregs are renumbered after the frame layout as well, which also remaps `VREGSLOTS`, and an
+  all-zero integer array is `dcb.b` from source too, so building from a `.p8ir` gives the same assembly again;
+  upstream's register arguments made this show
+- `StackFrameLayout`: upstream's check of the reserved vreg range uses the branch's `RegisterNum.skipReserved`
+- new6502 keeps the branch's loop counter in BSS (U62) instead of upstream's X/Y counters; its loop tests are
+  changed to match
+- branch tests changed for upstream: the VM rejects an implicit pointer to `uword`, m68k float parameters arrive by
+  `loadhr`, the indexed form in the quad IR tests, the wording of the negative repeat count
+- the example sizes are upstream's plus the same differences the branch had before the merge
+- every symbol dump regenerated with `make symboldumps`
+
+### Nothing for p8p8
+- the prog8-coder skill and review prompt, todo and docs updates, a comparison with the freepascal m68k backend,
+  example fixes (keyboardhandler, amiga trackloader) (47002cf95, 09a98af54, 0aff73e3c, a7604fa2b, e59e20a7a,
+  98bc2655b)
+
 ## master ebb3cf8c5 .. 660915201, merged 2026-12-15
 
 ### Language and grammar

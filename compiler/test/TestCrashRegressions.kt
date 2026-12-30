@@ -256,7 +256,7 @@ main {
     struct A { ubyte x }
     struct B { uword y }
     sub show(^^B b) {
-        cx16.r0 = b
+        cx16.r0 = b as uword
     }
     sub start() {
         ^^A @shared a = 1000

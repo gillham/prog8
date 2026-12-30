@@ -10,6 +10,7 @@ import prog8.code.SymbolTable
 import prog8.code.SymbolTableMaker
 import prog8.code.ast.*
 import prog8.code.core.*
+import prog8.code.optimize.normalizeNegatedConditions
 import prog8.code.optimize.optimizeSimplifiedAst
 import prog8.code.source.ImportFileSystem.expandTilde
 import prog8.code.target.*
@@ -296,6 +297,8 @@ fun compileProgram(args: CompilerArguments): CompilationResult? {
                         // symbolTable = stMaker.make()        // need an updated ST because the optimization changes stuff
                     }
 
+                    normalizeNegatedConditions(intermediateAst)
+
                     // Remove redundant pointer typecasts - must run AFTER optimization, BEFORE code generation
                     SubtypeResolver.removeRedundantPointerCasts(intermediateAst)
                     args.errors.report()
@@ -506,8 +509,14 @@ private class BuiltinFunctionsFacade(functions: Map<String, FSignature>): IBuilt
         else setOf("sizeof", "len", "offsetof")
         if(funcName !in quadEvaluators && args.any { it.inferType(program).isQuad })
             return null
-        if(funcName=="msw" && args[0].inferType(program).let { !it.isLong && !it.isQuad && !(program.target.POINTER_MEM_SIZE>2u && (it.isPointer || it.isIterable)) })
-            return listOf(NumericLiteral.optimalInteger(0, position))
+        // msw of a word- or byte-width value is always 0, even for a non-const argument. A pointer
+        // is only word-width on 16-bit-pointer targets; on 32-bit-pointer targets msw of a pointer
+        // is the high word of a 32-bit value and must be evaluated at runtime instead.
+        if(funcName=="msw") {
+            val argDt = args[0].inferType(program)
+            if(argDt.isWords || argDt.isBytes || (argDt.isPointer && program.target.POINTER_MEM_SIZE <= 2u))
+                return listOf(NumericLiteral.optimalInteger(0, position))
+        }
 
         val func = BuiltinFunctions[funcName]
         if(func!=null) {
@@ -581,8 +590,12 @@ fun parseMainModule(filepath: Path,
             errors.err("BASIC launcher requires output type PRG", program.toplevelModule.position)
     }
 
-    if(compilerOptions.romable && compilerOptions.floats)
-        errors.err("When ROMable code is selected, floating point support is not available", program.toplevelModule.position)
+    if(compilerOptions.romable) {
+        if(compTarget.cpu.is68k)
+            errors.err("the romable option is not supported on the m68k targets (no ROM program generation)", program.toplevelModule.position)
+        if(compilerOptions.floats)
+            errors.err("When ROMable code is selected, floating point support is not available", program.toplevelModule.position)
+    }
 
     errors.report()
 

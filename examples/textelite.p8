@@ -984,7 +984,7 @@ planet {
             txt.chrout(strings.upperchar(cx16.r0L))
     }
 
-    sub getword(ubyte listnum, ubyte wordidx) -> ^^ubyte {
+    sub getword(ubyte listnum, ubyte wordidx) -> pointer {
         pointer list = wordlists[listnum-$81]
         return peekp(list + wordidx*sizeof(pointer))      ; this depends on the word list itself to be @nosplit !
     }
